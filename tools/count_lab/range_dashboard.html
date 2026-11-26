@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board range map</title>
+<style>
+:root {
+  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink2: #52514e; --mute: #8a8984;
+  --line: #e4e3df; --grid: #eeede9;
+  --good: #0ca30c; --critical: #d03b3b; --warning: #fab219;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100;
+  --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948;
+  --v-clear: #0b0b0b; --v-weak: #8a8984; --v-none: #e4e3df;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --mute: #8f8e88;
+    --line: #2f2f2c; --grid: #262624;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
+    --v-clear: #f0efec; --v-weak: #8f8e88; --v-none: #383835;
+  }
+}
+:root[data-theme="dark"] {
+  --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --mute: #8f8e88;
+  --line: #2f2f2c; --grid: #262624;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+  --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
+  --v-clear: #f0efec; --v-weak: #8f8e88; --v-none: #383835;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1240px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink2); margin: 0 0 8px; }
+.sub { color: var(--ink2); font-size: 13px; margin: 2px 0 0; }
+.top { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; justify-content: space-between; margin-bottom: 12px; }
+.badge { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); }
+.badge i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+@media (min-width: 980px) { .layout { grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); } }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.tools { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+button { font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--page); color: var(--ink); cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+button[aria-pressed="true"] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+button .sw { width: 10px; height: 10px; border-radius: 3px; }
+.mapwrap { overflow-x: auto; }
+svg { display: block; }
+.gl { stroke: var(--grid); stroke-width: 1; }
+.cellhit { fill: transparent; pointer-events: none; }
+.placing .cellhit { pointer-events: all; cursor: crosshair; }
+.cellhit:hover { fill: var(--grid); }
+.spot { fill: var(--surface); stroke: var(--mute); stroke-width: 1; }
+.spotlbl { font-size: 9px; fill: var(--ink2); text-anchor: middle; pointer-events: none; }
+.dev { stroke: var(--surface); stroke-width: 2; }
+.devlbl { font-size: 10px; font-weight: 700; fill: #fff; text-anchor: middle; pointer-events: none; }
+.aplbl { font-size: 10px; font-weight: 700; fill: var(--surface); text-anchor: middle; pointer-events: none; }
+.fz { fill: none; stroke-width: 2; stroke-dasharray: 6 4; opacity: .9; }
+.link { stroke-linecap: round; }
+.watermark { font-size: 15px; font-weight: 700; fill: var(--ink2); opacity: .5; text-anchor: middle; pointer-events: none; letter-spacing: .04em; }
+.boards { display: grid; gap: 10px; }
+.bc { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.bc .hd { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.bc .hd .sw { width: 12px; height: 12px; border-radius: 3px; }
+.bc .st { margin-left: auto; font-size: 12px; font-weight: 600; display: inline-flex; gap: 5px; align-items: center; }
+.kv { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px; margin-top: 8px; }
+.kv div { font-size: 12px; color: var(--ink2); }
+.kv b { display: block; font-size: 15px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.act { margin-top: 8px; }
+.bar { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
+.bar > span { display: block; height: 100%; border-radius: 4px; }
+.spark { width: 100%; height: 44px; margin-top: 6px; }
+.spark path { fill: none; stroke-width: 2; }
+.muted { color: var(--ink2); font-size: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink2); margin-top: 8px; }
+.legend span { display: inline-flex; gap: 6px; align-items: center; }
+.legend i { display: inline-block; width: 18px; height: 0; border-top: 2px dashed var(--ink2); }
+.legend .dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid var(--mute); }
+.notes { margin-top: 16px; }
+.notes li { margin: 4px 0; color: var(--ink2); font-size: 13px; }
+#tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--page); font-size: 12px; padding: 6px 8px; border-radius: 6px; max-width: 280px; display: none; z-index: 5; }
+#msg { min-height: 18px; font-size: 12px; color: var(--ink2); }
+table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <div>
+      <h1>Board range map</h1>
+      <p class="sub">Every board on one floor plan: where it is, its model sensing zone, its live disturbance, and its measured map once a walk test exists.</p>
+    </div>
+    <span class="badge" id="mode"><i style="background:var(--warning)"></i>model + live, not measured yet</span>
+  </div>
+
+  <div id="demo" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:10px;border:2px solid var(--critical);font-weight:700">SYNTHETIC DEMO: invented positions, invented walk-test results. Not your office, not a measurement.</div>
+  <div class="layout">
+    <section class="card">
+      <h2>Floor plan</h2>
+      <div class="tools" id="tools"></div>
+      <div id="msg">Pick what to place, then click a cell.</div>
+      <div class="mapwrap"><svg id="map" role="img" aria-label="Floor plan with the AP, boards and spots"></svg></div>
+      <div class="legend" id="legend"></div>
+    </section>
+    <section class="card">
+      <h2>Boards, live</h2>
+      <div class="boards" id="boards"></div>
+    </section>
+  </div>
+
+  <section class="card notes">
+    <h2>How to read this</h2>
+    <ul>
+      <li><b>Dashed ellipse</b>: the first Fresnel zone of the straight AP-board path, a <b>model</b> of where a person changes that link most. Reflections make other places sensitive too, through walls included. Not measured.</li>
+      <li><b>Link line thickness</b>: that board's live disturbance ("dist", the last second of the AP's CSI) against its own quiet level of the last 10 minutes. It shows <b>which</b> link is disturbed now, not <b>where</b>, and it is not presence. Boards placed side by side see nearly the same path and will look alike.</li>
+      <li><b>Spot dots</b> (after a walk test, one dot per board): how clearly that board's CSI moved while one person moved at the spot, against when they were still. One placement, one day: not a detection range, not an accuracy.</li>
+      <li>The grid, spots and AP come from the first board's labelling page (Layout tab), so spot names match the labels. Change the grid size and spots there.</li>
+    </ul>
+    <table id="spotTable" aria-label="Measured spots per board"></table>
+  </section>
+</main>
+<div id="tip"></div>
+<script>
+const SERIES = ["--s1","--s2","--s3","--s4","--s5","--s6","--s7","--s8"];
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const color = (i) => i < SERIES.length ? css(SERIES[i]) : css("--mute");
+const $ = (id) => document.getElementById(id);
+let state = null, placing = null;
+const VERD = { "clear": "--v-clear", "weak": "--v-weak", "not distinguishable today": "--v-none" };
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+function tools() {
+  if (!state) return;
+  const items = [{ key: "ap", label: "Place AP", sw: css("--ink") }].concat(
+    state.boards.map((b, i) => ({ key: "b:" + b.name, label: "Place " + b.name, sw: color(i) })));
+  const sig = items.map((x) => x.key).join("|") + "|" + placing;
+  if ($("tools").dataset.sig === sig) return;
+  $("tools").dataset.sig = sig;
+  $("map").classList.toggle("placing", !!placing);
+  $("tools").innerHTML = items.map((x) =>
+    `<button data-k="${esc(x.key)}" aria-pressed="${placing === x.key}"><span class="sw" style="background:${x.sw}"></span>${esc(x.label)}</button>`).join("");
+  $("tools").querySelectorAll("button").forEach((b) => b.onclick = () => {
+    placing = placing === b.dataset.k ? null : b.dataset.k;
+    $("msg").textContent = placing ? `Click the cell for ${placing === "ap" ? "the AP" : placing.slice(2)}.` : "Pick what to place, then click a cell.";
+    tools();
+  });
+}
+
+async function place(col, row) {
+  if (!placing) return;
+  const body = placing === "ap" ? { what: "ap", col, row } : { what: "board", name: placing.slice(2), col, row };
+  try {
+    const r = await fetch("/api/place", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    $("msg").textContent = r.ok ? `Placed ${j.placed} at column ${col + 1}, row ${row + 1}.` : `Not placed: ${j.error}`;
+  } catch (e) { $("msg").textContent = "Not placed: " + e; }
+  placing = null; tools(); refresh();
+}
+
+function fresnel(ax, ay, bx, by, fMHz) {
+  const lam = 299.792458 / fMHz, d = Math.hypot(bx - ax, by - ay);
+  const a = (d + lam / 2) / 2, b = Math.sqrt(Math.max(a * a - (d / 2) ** 2, 0));
+  return { cx: (ax + bx) / 2, cy: (ay + by) / 2, a, b, ang: Math.atan2(by - ay, bx - ax) * 180 / Math.PI };
+}
+
+function drawMap() {
+  const L = state.layout, cm = L.cell_m;
+  const S = Math.max(26, Math.min(60, Math.floor(820 / Math.max(L.cols, L.rows))));
+  const W = L.cols * S, H = L.rows * S, k = S / cm;
+  const svg = $("map");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("width", W); svg.style.maxWidth = "100%";
+  const c = (p) => [(p.col + 0.5) * S, (p.row + 0.5) * S];
+  let g = `<rect width="${W}" height="${H}" fill="var(--surface)"/>`;
+  for (let x = 0; x <= L.cols; x++) g += `<line class="gl" x1="${x * S}" y1="0" x2="${x * S}" y2="${H}"/>`;
+  for (let y = 0; y <= L.rows; y++) g += `<line class="gl" x1="0" y1="${y * S}" x2="${W}" y2="${y * S}"/>`;
+  // model zones and live links
+  state.boards.forEach((b, i) => {
+    if (!L.ap || !b.cell) return;
+    const [ax, ay] = c(L.ap), [bx, by] = c(b.cell);
+    const f = fresnel(ax / k, ay / k, bx / k, by / k, state.freq_mhz);
+    g += `<ellipse class="fz" cx="${f.cx * k}" cy="${f.cy * k}" rx="${f.a * k}" ry="${Math.max(f.b * k, 1)}" transform="rotate(${f.ang} ${f.cx * k} ${f.cy * k})" stroke="${color(i)}"/>`;
+    const r = b.ratio ?? 1, w = b.ok && b.state.dist != null ? Math.max(2, Math.min(14, 2 + 3 * (r - 1))) : 2;
+    g += `<line class="link" x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}" stroke="${color(i)}" stroke-width="${w}" opacity="${b.ok ? 0.85 : 0.3}" data-tip="${esc(b.name)}: live dist ${b.state.dist ?? "-"}, ${b.ratio != null ? b.ratio + "× its quiet level" : "quiet level not known yet"}"/>`;
+  });
+  // spots + measured dots
+  const maps = state.boards.map((b) => (b.map && b.map.spots) || {});
+  for (const s of L.seats) {
+    const [x, y] = c(s);
+    g += `<rect class="spot" x="${x - S * 0.32}" y="${y - S * 0.32}" width="${S * 0.64}" height="${S * 0.64}" rx="4" data-tip="spot ${esc(s.id)}${s.name ? " · " + esc(s.name) : ""}"/>`;
+    g += `<text class="spotlbl" x="${x}" y="${y - S * 0.36}">${esc(s.id)}</text>`;
+    const n = state.boards.length;
+    state.boards.forEach((b, i) => {
+      const m = maps[i][s.id];
+      if (!m) return;
+      const dx = n === 1 ? 0 : (i - (n - 1) / 2) * Math.min(S * 0.5 / (n - 1), 10);
+      const fill = VERD[m.verdict] ? css(VERD[m.verdict]) : "none";
+      const dash = VERD[m.verdict] ? "" : `stroke-dasharray="2 2"`;
+      g += `<circle cx="${x + dx}" cy="${y + 2}" r="5" fill="${fill}" stroke="${color(i)}" stroke-width="2" ${dash} data-tip="${esc(b.name)} at ${esc(s.id)}: ${esc(m.verdict)}${m.above_still != null ? ", " + Math.round(m.above_still * 100) + " % of windows above still" : ""}, ${m.visits} visit(s)"/>`;
+    });
+  }
+  if (L.ap) { const [x, y] = c(L.ap); g += `<rect class="dev" x="${x - S * 0.42}" y="${y - S * 0.3}" width="${S * 0.84}" height="${S * 0.6}" rx="5" fill="var(--ink)" data-tip="AP"/><text class="aplbl" x="${x}" y="${y + 4}">AP</text>`; }
+  state.boards.forEach((b, i) => {
+    if (!b.cell) return;
+    const [x, y] = c(b.cell);
+    g += `<rect class="dev" x="${x - S * 0.42}" y="${y - S * 0.3}" width="${S * 0.84}" height="${S * 0.6}" rx="5" fill="${color(i)}" data-tip="${esc(b.name)}"/><text class="devlbl" x="${x}" y="${y + 4}">B${i + 1}</text>`;
+  });
+  if (state.demo) g += `<text class="watermark" x="${W / 2}" y="${H / 2}" style="font-size:28px">SYNTHETIC DEMO</text>`;
+  else if (!state.measured) g += `<text class="watermark" x="${W / 2}" y="${H - 10}">MODEL + LIVE · NOT MEASURED YET</text>`;
+  for (let r = 0; r < L.rows; r++) for (let q = 0; q < L.cols; q++)
+    g += `<rect class="cellhit" x="${q * S}" y="${r * S}" width="${S}" height="${S}" data-c="${q}" data-r="${r}"/>`;
+  svg.innerHTML = g;
+  svg.querySelectorAll(".cellhit").forEach((el) => el.onclick = () => place(+el.dataset.c, +el.dataset.r));
+}
+
+function spark(b, i) {
+  const pts = b.spark; if (!pts || pts.length < 2) return `<div class="muted">collecting…</div>`;
+  const W = 300, H = 44, vmax = Math.max(...pts.map((p) => p[1])) * 1.1 || 1;
+  const d = pts.map((p, j) => `${j ? "L" : "M"}${(W + p[0] / 120 * W).toFixed(1)},${(H - 2 - p[1] / vmax * (H - 4)).toFixed(1)}`).join("");
+  const q = b.quiet != null ? `<line x1="0" x2="${W}" y1="${H - 2 - b.quiet / vmax * (H - 4)}" y2="${H - 2 - b.quiet / vmax * (H - 4)}" stroke="var(--mute)" stroke-dasharray="3 3" stroke-width="1"/>` : "";
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="${esc(b.name)} dist, last 2 minutes">${q}<path d="${d}" stroke="${color(i)}"/></svg><div class="muted">dist, last 2 min${b.quiet != null ? " · dashed = quiet level" : ""}</div>`;
+}
+
+function drawBoards() {
+  $("boards").innerHTML = state.boards.map((b, i) => {
+    const s = b.state || {};
+    const st = b.ok ? `<span class="st"><i style="width:8px;height:8px;border-radius:50%;background:var(--good);display:inline-block"></i>streaming${s.recording ? " · recording" : ""}</span>`
+                    : `<span class="st"><i style="width:8px;height:8px;border-radius:50%;background:var(--critical);display:inline-block"></i>no data</span>`;
+    const pct = b.ratio != null ? Math.max(4, Math.min(100, (b.ratio - 1) / 4 * 100)) : 0;
+    return `<div class="bc">
+      <div class="hd"><span class="sw" style="background:${color(i)}"></span>${esc(b.name)}${st}</div>
+      <div class="muted">${esc(b.url)} · ${b.cell ? `cell ${b.cell.col + 1},${b.cell.row + 1}` : "<b>not placed</b>"}${b.ok ? "" : " · " + esc(b.err)}</div>
+      <div class="kv">
+        <div>CSI/s<b>${s.rate ?? "-"}</b></div>
+        <div>RSSI<b>${s.rssi ?? "-"}</b></div>
+        <div>drops · reboots<b>${s.drops ?? "-"} · ${s.reboots ?? "-"}</b></div>
+        <div>dist now<b>${s.dist != null ? Number(s.dist).toFixed(4) : "-"}</b></div>
+        <div>× quiet<b>${b.ratio != null ? Number(b.ratio).toFixed(2) : "-"}</b></div>
+        <div>frame<b>${s.dist_len ? s.dist_len + " B" : "-"}</b></div>
+      </div>
+      <div class="act"><div class="bar"><span style="width:${pct}%;background:${color(i)}"></span></div>${spark(b, i)}</div>
+    </div>`;
+  }).join("");
+}
+
+function drawLegend() {
+  let h = `<span><i></i>model zone (first Fresnel zone)</span><span><b style="font-weight:600">line width</b> = live disturbance vs quiet</span>`;
+  if (state.measured) h += `<span><span class="dot" style="background:var(--v-clear)"></span>clear</span><span><span class="dot" style="background:var(--v-weak)"></span>weak</span><span><span class="dot" style="background:var(--v-none)"></span>not distinguishable today</span><span><span class="dot" style="border-style:dashed"></span>one visit only / not enough data</span>`;
+  $("legend").innerHTML = h;
+  const rows = [];
+  state.boards.forEach((b) => { for (const [sid, m] of Object.entries((b.map && b.map.spots) || {})) rows.push(`<tr><td>${esc(b.name)}</td><td>${esc(sid)}</td><td>${esc(m.verdict)}</td><td>${m.above_still != null ? Math.round(m.above_still * 100) + " %" : "-"}</td><td>${m.visits}</td></tr>`); });
+  $("spotTable").innerHTML = rows.length ? `<tr><th>board</th><th>spot</th><th>verdict</th><th>windows above still</th><th>visits</th></tr>` + rows.join("") : "";
+  $("mode").innerHTML = state.measured ? `<i style="background:var(--good)"></i>measured maps loaded` : `<i style="background:var(--warning)"></i>model + live, not measured yet`;
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/api/all", { cache: "no-store" });
+    state = await r.json();
+    $("demo").style.display = state.demo ? "block" : "none";
+    tools(); drawMap(); drawBoards(); drawLegend();
+    if (!state.layout_ok) $("msg").textContent = "Cannot read the first board's layout: is its lab_server running?";
+  } catch (e) { $("msg").textContent = "Dashboard server not reachable: " + e; }
+}
+document.addEventListener("mousemove", (e) => {
+  const t = e.target.closest && e.target.closest("[data-tip]"), tip = $("tip");
+  if (!t) { tip.style.display = "none"; return; }
+  tip.textContent = t.getAttribute("data-tip"); tip.style.display = "block";
+  tip.style.left = Math.min(e.clientX + 12, innerWidth - 290) + "px"; tip.style.top = (e.clientY + 12) + "px";
+});
+refresh(); setInterval(refresh, 1000);
+</script>
+</body>
+</html>

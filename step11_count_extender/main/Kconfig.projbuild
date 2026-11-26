@@ -1,0 +1,317 @@
+menu "ESP32-C5 CSI Human Detector (Step 11: count lab + extender)"
+
+    menu "WiFi"
+
+        config CSI_WIFI_SSID
+            string "WiFi SSID (2.4 GHz)"
+            default "MyRouter"
+
+        config CSI_WIFI_PASSWORD
+            string "WiFi Password"
+            default "mypassword"
+
+        config CSI_WIFI_BSSID
+            string "Pin the AP BSSID (optional, aa:bb:cc:dd:ee:ff)"
+            default ""
+            help
+                Empty = join any AP with CSI_WIFI_SSID (the default). Set
+                it to one AP's MAC address to keep the board on that AP
+                for a lab session: in an office where several APs share
+                the SSID the board may otherwise roam, and after a roam
+                the detector re-locks and may detect against the old
+                AP's baseline (see main.c). A malformed value is logged
+                and ignored.
+
+        config CSI_WIFI_MAX_RETRY
+            int "Maximum connection retries"
+            default 10
+
+        config CSI_PING_INTERVAL_MS
+            int "Ping interval in milliseconds"
+            default 20
+            range 5 1000
+            help
+                Sets the CSI sample rate. 20 ms = 50 Hz.
+
+    endmenu
+
+    menu "CSI capture"
+
+        config CSI_LLTF_ONLY
+            bool "Capture L-LTF only (one fixed CSI shape)"
+            default n
+            help
+                Turn ON if Step 04's histogram fragmented across three or
+                more shapes. Changing this INVALIDATES a stored baseline -
+                the firmware will detect that and recalibrate itself.
+
+        config CSI_LOCK_PACKETS
+            int "Packets to observe before locking the CSI shape"
+            default 200
+            range 20 2000
+
+    endmenu
+
+    menu "Calibration"
+
+        config CSI_FORCE_RECALIBRATE
+            bool "Force recalibration on next boot"
+            default n
+            help
+                The board-independent way to recalibrate. Turn this ON,
+                flash, leave the room while it calibrates, then turn it OFF
+                and flash again so it does not recalibrate on every reboot.
+
+                (The firmware also calibrates automatically whenever no
+                valid baseline is stored, so a brand-new board just works.)
+
+        config CSI_CAL_WARMUP_S
+            int "Calibration warm-up seconds"
+            default 5
+            range 2 60
+
+        config CSI_CAL_PHASE_A_S
+            int "Phase A seconds (per-subcarrier noise)"
+            default 15
+            range 5 120
+
+        config CSI_CAL_PHASE_B_S
+            int "Phase B seconds (metric noise floor)"
+            default 15
+            range 5 120
+
+        config CSI_CAL_LEAVE_ROOM_S
+            int "Grace period before calibration starts (seconds)"
+            default 10
+            range 0 120
+            help
+                Countdown after boot so you have time to walk out of the
+                room before measurement begins.
+
+        config CSI_SELECT_MIN_AMP
+            int "Subcarrier selection: minimum mean amplitude (x100)"
+            default 20
+            range 1 100
+
+    endmenu
+
+    menu "Detection tuning"
+
+        config CSI_MOTION_SIGMA_X100
+            int "Motion trigger, hundredths of a standard deviation"
+            default 500
+            range 100 5000
+            help
+                Raise for fewer false alarms, lower for more sensitivity.
+                This is the primary detector.
+
+        config CSI_MOTION_RELEASE_X100
+            int "Motion release threshold, hundredths of a std dev"
+            default 250
+            range 50 5000
+
+        config CSI_STATIC_SIGMA_X100
+            int "Static-presence trigger, hundredths of a std dev"
+            default 500
+            range 100 5000
+
+        config CSI_STATIC_SUSTAIN_MS
+            int "Static presence must persist this long (ms)"
+            default 4000
+            range 500 60000
+
+        config CSI_PRESENCE_HOLD_MS
+            int "Hold PRESENT this long after the last trigger (ms)"
+            default 5000
+            range 500 120000
+
+        config CSI_SLOW_FREEZE_MAX_S
+            int "Freeze the empty-room reference for at most this long (s)"
+            default 600
+            range 0 7200
+            help
+                While PRESENT, the slow reference that the static branch
+                compares against stops adapting - otherwise it absorbs the
+                person within about a minute, then reports them again as a
+                "change" for a minute or two after they leave. The freeze
+                is capped so that a real change made while someone is in
+                the room (furniture moved, a door left open) cannot hold
+                PRESENT forever: after this many seconds of continuous
+                presence the reference adapts again. 0 = no cap (not
+                recommended).
+
+        config CSI_NO_CSI_TIMEOUT_MS
+            int "Report 'no_csi' after this long without a usable packet (ms)"
+            default 5000
+            range 1000 60000
+            help
+                If the link drops or the CSI shape changes, the detector
+                would otherwise freeze on its last decision - possibly
+                PRESENT with the LED on. After this timeout it clears
+                PRESENT, turns the LED off and emits state "no_csi" until
+                packets flow again.
+
+    endmenu
+
+    menu "Outputs"
+
+        config CSI_LED_GPIO
+            int "GPIO for a presence LED (-1 to disable)"
+            default -1
+            range -1 48
+            help
+                Plain on/off LED. Left disabled by default because devkit
+                LED pins differ - check YOUR board's schematic first. Boards
+                whose only LED is an addressable RGB (WS2812) type will not
+                work with this simple drive.
+
+        config CSI_LED_ACTIVE_LOW
+            bool "Presence LED is active low"
+            default n
+            depends on CSI_LED_GPIO >= 0
+
+        config CSI_BUTTON_GPIO
+            int "GPIO for a recalibrate button (-1 to disable)"
+            default -1
+            range -1 48
+            help
+                Hold for 2 seconds to recalibrate. Assumed active-low with
+                an internal pull-up, which is how a BOOT-style button is
+                normally wired. Check your board's schematic for the pin
+                number - it is not the same across devkits, which is why
+                there is no default here.
+
+        config CSI_JSON_PERIOD_MS
+            int "Emit a JSON status line every N ms (0 to disable)"
+            default 500
+            range 0 60000
+            help
+                Machine-readable output for a host script, Home Assistant,
+                an MQTT bridge, and so on. Lines start with 'JSON ' so they
+                are easy to grep out of the log stream.
+
+        config CSI_HUMAN_READABLE
+            bool "Also print the human-readable bar graph"
+            default y
+
+    endmenu
+
+    menu "Streaming"
+
+        config CSI_STREAM_ENABLE
+            bool "Stream raw CSI over UDP to a lab host"
+            default y
+            help
+                Sends every accepted CSI frame (32-byte CS11 header + the raw
+                CSI bytes) and, once a second, the detector's JSON line to
+                ONE host that asked for it. The host asks by sending the
+                9-byte datagram "CS11HELLO" to the board's IP on
+                CSI_STREAM_PORT at least every 10 s; without that the board
+                sends nothing. Costs
+                CSI_STREAM_QUEUE x 800 bytes of heap and a little air time
+                while a host is listening. The wire format is in
+                main/csi_stream.h.
+
+                The detector runs Step 08's code, but its input is filtered
+                to the AP's BSSID (and, with CSI_LLTF_ONLY, excludes
+                control frames), so it is not fed exactly what Step 08 is
+                fed: recalibrate after the first flash.
+
+                Any host that can reach this port can take the stream over
+                with one HELLO (latest HELLO wins), and the board answers
+                the HELLO's source address. Use it on a network you trust.
+
+        config CSI_STREAM_PORT
+            int "UDP port for HELLO and streaming"
+            default 5011
+            range 1024 65535
+
+        config CSI_STREAM_QUEUE
+            int "Stream queue slots (800 bytes each)"
+            default 32
+            range 4 128
+            help
+                Frames waiting for the sender task. When it is full the
+                frame is dropped and counted ("stream: ... dropped M").
+                32 slots = 25,600 bytes of heap. Raise it only if the
+                drop count grows while the free heap has room.
+
+    endmenu
+
+    menu "Extender"
+
+        config CSI_EXTENDER
+            bool "Also broadcast a Wi-Fi access point (extender)"
+            default n
+            select LWIP_IP_FORWARD
+            select LWIP_IPV4_NAPT
+            help
+                The board stays a station on your network AND broadcasts an
+                access point of its own (WIFI_MODE_APSTA). Phones or laptops
+                that join it are routed to the upstream network through
+                software NAT, and the frames they send give the board more
+                CSI from more positions in the room.
+
+                READ THIS BEFORE TURNING IT ON:
+                * It broadcasts an access point and NATs its clients into
+                  your network - on any company network, with either SSID
+                  option, get IT approval first.
+                * The AP is up only while the upstream link is up: the
+                  board boots as a plain station, starts the AP once it
+                  has an IP, and stops it after 15 s without the upstream
+                  link.
+                * If the upstream network has no password, the extender
+                  AP would be OPEN; that is refused unless
+                  CSI_EXTENDER_ALLOW_OPEN is set.
+                * With "Use the SAME SSID and password" (the default when
+                  this is on) the board advertises the SAME SSID and
+                  password as the network it joins. On a company network
+                  that is a rogue / "evil twin" access point: devices may
+                  roam onto it without asking, and wireless intrusion
+                  detection may flag or contain it. Get IT approval first.
+                * Throughput is limited: NAT runs in software on a
+                  single-core chip that is also doing CSI.
+                * One radio: the AP always uses the channel of the network
+                  the station joined.
+                * The AP hands out 192.168.4.x addresses (AP 192.168.4.1/24)
+                  and passes on the upstream DNS server.
+
+                Turning this on also turns on LWIP_IP_FORWARD and
+                LWIP_IPV4_NAPT (selected here), which NAT needs.
+
+        config CSI_EXTENDER_SAME_SSID
+            bool "Use the SAME SSID and password as the upstream network"
+            default y
+            depends on CSI_EXTENDER
+            help
+                Mirrors CSI_WIFI_SSID and CSI_WIFI_PASSWORD. On a company
+                network this is a rogue / "evil twin" access point and needs
+                IT approval. Turn it off to use CSI_EXTENDER_SSID instead
+                (the password is still CSI_WIFI_PASSWORD). The custom SSID
+                still uses the upstream password and still bridges clients
+                into the upstream network.
+
+        config CSI_EXTENDER_SSID
+            string "Extender SSID (when not the same SSID)"
+            default "CSI-Extender"
+            depends on CSI_EXTENDER && !CSI_EXTENDER_SAME_SSID
+
+        config CSI_EXTENDER_ALLOW_OPEN
+            bool "Allow an OPEN extender AP when the upstream has no password"
+            default n
+            depends on CSI_EXTENDER
+            help
+                Off (default): with an empty CSI_WIFI_PASSWORD the extender
+                is refused (logged) and the board stays a plain station.
+                On: the AP is open and NATs anyone in range into the
+                upstream network.
+
+        config CSI_EXTENDER_MAX_CONN
+            int "Maximum extender clients"
+            default 4
+            range 1 10
+            depends on CSI_EXTENDER
+
+    endmenu
+
+endmenu

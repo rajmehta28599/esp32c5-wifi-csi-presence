@@ -4754,6 +4754,17 @@ static void wifi_init_sta(void)
     strncpy((char *)wc.sta.ssid, CONFIG_CSI_WIFI_SSID, sizeof(wc.sta.ssid) - 1);
     strncpy((char *)wc.sta.password, CONFIG_CSI_WIFI_PASSWORD, sizeof(wc.sta.password) - 1);
 
+    /* Do not offer to be a beamformee (DECISIONS D-177). An 11ax AP that
+     * may beamform to us steers every frame, and this step's CSI config
+     * drops beamformed frames (acquire_csi_beamformed = 0): on one office
+     * 11ax AP on 2026-11-05 that left ~0 HT/HE CSI/s, and with these bits
+     * ~46/s (measured with Step 08's config, not with this step). Capturing
+     * beamformed frames instead would mix the AP's steering matrix into the
+     * channel, and it changes whenever the AP re-sounds (an inference). */
+    wc.sta.he_su_beamformee_disabled  = 1;
+    wc.sta.vht_su_beamformee_disabled = 1;
+    wc.sta.vht_mu_beamformee_disabled = 1;
+
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());

@@ -4,7 +4,8 @@ A complete, open-source human presence/motion detector built on **Wi-Fi Channel
 State Information (CSI)** from a single **ESP32-C5**. No camera, no PIR, no
 extra sensor — just the radio that is already in the chip.
 
-Ten small projects. Each one builds, flashes, and does one new thing. By
+Ten small projects (plus Step 11, a data-collection lab added on
+2026-11-16). Each one builds, flashes, and does one new thing. By
 Step 08 you have a finished detector that calibrates itself and reports
 `HUMAN DETECTED` over serial, JSON, and an optional LED. Step 09 benchmarks
 it against Espressif's own sensing stack. Step 10 adds **experimental**
@@ -36,7 +37,7 @@ about what "recognise the human" means with one antenna:
 
 | | |
 |---|---|
-| ✅ **Detects a human who moves** | walking, gesturing, shifting weight, standing up, reaching. This is what single-antenna CSI is known to deliver in published work ([REFERENCES](docs/REFERENCES.md)). This code has not yet been measured on a board ([TESTING §0](docs/TESTING.md#0-where-things-stand-2026-11-03)). |
+| ✅ **Detects a human who moves** | walking, gesturing, shifting weight, standing up, reaching. This is what single-antenna CSI is known to deliver in published work ([REFERENCES](docs/REFERENCES.md)). This code has not yet been measured on a board ([TESTING §0](docs/TESTING.md#0-where-things-stand-2026-11-18)). |
 | ⚠️ **Motionless person: unreliable** | there is a secondary "static presence" branch that helps, but do not build a safety system on it. |
 | 🧪 **Which human: EXPERIMENTAL (Step 10)** | Step 10 learns up to four people from how they *walk* (you enrol each one, walking alone by several different routes) and names whoever walks past, one at a time. The best published ESP32 result is **95 % for 2 people, 74 % for 3**, in a controlled room ([§3.4](docs/REFERENCES.md)). That is the ceiling, not what this code has shown. It cannot recognise someone sitting still (their vitals carry the name they were recognised by on the way in, see below), or a stranger (only `"unknown"`). With two or more people moving it answers `"multiple"`, but only after you have trained the counter. Before that, two people walking together get named as one. Recognising anyone, anywhere, several at once is not achievable on this hardware; anyone claiming it is overselling. **Unvalidated on hardware.** |
 | 🧪 **How many: EXPERIMENTAL (Step 10)** | One link can at best tell **one moving person from two or more**, after you train it in your room. Until then it reports 1 whenever anyone is present. Real counting (0–5 people, 89.8 % within ±1) took **four crossing links** in the literature. It says nothing about people sitting still: two people who sit down without having been seen moving together are invisible to it. **Unvalidated on hardware.** |
@@ -53,8 +54,10 @@ about what "recognise the human" means with one antenna:
   `main.c` of Steps 02–09. Since then Step 03 was rebuilt (2026-09-23 and
   2026-09-25), Step 04 on 2026-09-25 (0xd97a0), and Step 08 (0xdb340, 57 % of
   its 2 MB partition free) and the root project (0xdb350) on 2026-09-28 (see
-  below). Steps 02, 05–07 and 09 have **not** been rebuilt since those edits,
-  so build them before you rely on them.
+  below). Steps 02, 05–07 and 09 have **not** been rebuilt since those edits
+  on Windows v6.0.2, so build them before you rely on them. On Ubuntu v6.1
+  Steps 03–07 and 10 were rebuilt on 2026-11-19 with 0 warnings (the
+  2026-11-19 bullet below).
 * **Compile-verified, Step 10** (2026-09-24). Clean build (`build/` and
   `sdkconfig` deleted, `set-target esp32c5`, `build`): **0 warnings,
   0 errors**. After a later round of review fixes the same day, an
@@ -117,7 +120,8 @@ about what "recognise the human" means with one antenna:
   boot is identified by its ELF hash; its `Compile time` line is stale. With
   the hotspot off it never joined Wi-Fi, so **its channel check has not run
   on the board yet** (see [docs/TESTING.md §5.1](docs/TESTING.md#51-hardware)).
-  **Step 08 has not run on the board. No accuracy of any kind has been
+  **Step 08 had not run on a board by then** (it first ran on 2026-11-16:
+  *Hardware, 2026-11-05 and 2026-11-16*, below). **No accuracy of any kind has been
   measured**, and no run so far recorded who was in the room, so the
   presence and breathing values the soak printed mean nothing yet.
 * **Builds and host checks on 2026-09-28**, after Steps 08 and 10 were made
@@ -147,8 +151,9 @@ about what "recognise the human" means with one antenna:
   **v5.5.1**, but v6.0.2 is what the project is pinned to and verified
   against. Step 10 was built and tested on v6.0.2 (Windows), built on v6.1
   (Ubuntu) since 2026-10-12 and host-tested there since 2026-10-16 (next
-  bullet); only v6.0.2 images have
-  run on the board. See *Everything is on ESP-IDF v6.0.2* below for why.
+  bullet); only v6.0.2 images had
+  run on a board until 2026-11-05 (*Hardware, 2026-11-05 and 2026-11-16*,
+  below). See *Everything is on ESP-IDF v6.0.2* below for why.
 * **Ubuntu side (ESP-IDF v6.1, DECISIONS D-170, D-171).** 10 projects build
   with 0 warnings (Step 09 cannot build on v6.1); the Step 10 host tests
   pass under gcc with warnings as errors (the same 11,453 checks) and the
@@ -156,7 +161,8 @@ about what "recognise the human" means with one antenna:
   state the same day (after it: 9 suites / 11,515 checks and 368
   combinations, next bullet)
   ([docs/TESTING.md §5.2](docs/TESTING.md#52-software-checks)). **No v6.1
-  image has run on the board.** ESP-IDF v6.1 changes nothing in the CSI
+  image had run on a board until 2026-11-05** (*Hardware, 2026-11-05 and
+  2026-11-16*, below). ESP-IDF v6.1 changes nothing in the CSI
   interface this project uses (DECISIONS D-173). On v6.1, use
   `idf.py flash -a` after an `erase-flash` (TESTING G22).
 * **Step 10 activity state and presence episodes (experimental, built
@@ -222,6 +228,43 @@ about what "recognise the human" means with one antenna:
   0xef360 from 2026-09-28, which has neither change. Step 08 and the root
   project did not change. The MSVC test runner was not run. The numbers
   are in [docs/TESTING.md §5.2](docs/TESTING.md#52-software-checks).
+* **Hardware, 2026-11-05 and 2026-11-16: an office 11ax AP, and Step 08's
+  first run (no accuracy).** The record is
+  [docs/TESTING.md §5.1](docs/TESTING.md#51-hardware), rows 2026-11-05 and
+  2026-11-16. A third C5 board, flashed from Ubuntu with ESP-IDF v6.1, on an
+  office 11ax AP (2.4 GHz, channel 1). The AP beamformed to the board, and
+  Step 08's capture drops beamformed frames, so it received **no CSI**;
+  Step 08 now tells the AP it cannot be a beamformee, and the CSI came back
+  (DECISIONS D-177). Then **Step 08 ran on a board for
+  the first time**: 490-byte CSI frames (245 subcarriers) at 47.7 per second,
+  and it calibrated and detected without a restart. **But the room was not
+  empty while it calibrated**, so its baseline is an occupied-room one and
+  what it reported says nothing about accuracy. On Linux, opening the
+  board's USB port resets it (TESTING G23).
+* **2026-11-19: the beamformee fix in Steps 03–07 and 10 (built, not run).**
+  The D-177 fix above was copied into Steps 03–07 and 10. All of them build
+  with **0 warnings** on Ubuntu v6.1 (Step 10 0xf5ab0), the Step 10 host
+  tests and switch matrix pass as before, and the ESP-IDF v6.0.2 headers
+  have the same three fields, but there is no Windows build yet. None of
+  these steps has run with the fix on a board (TESTING G24, §5.2 rows
+  2026-11-19).
+* **Step 11 count lab: first run on two boards (2026-11-20).** A new
+  project, `step11_count_extender`, streams raw CSI over Wi-Fi to a PC while
+  someone taps the people count on a web page (`tools/count_lab/`), to
+  collect training data for a coarse people count (DECISIONS D-178). It
+  builds with **0 warnings** in 5 switch combinations, the count-lab tests
+  pass (39), and a rehearsal against a simulated board ran end to end.
+  Those rehearsal numbers are synthetic, **not an accuracy**. On
+  2026-11-19 `tools/count_lab/js11_to_log.py` was added: it turns a
+  labelled lab session into a log that `tools/session_score.py` scores for
+  presence. On 2026-11-20 Step 11 was flashed to two boards on an office
+  11ax router: 490-byte CSI at 39-49 packets/s per board reached the PC with
+  no drops on the board. Both boards calibrated with people in the room and
+  nobody labelled a session yet, so there is **still no presence or count
+  result**. The same day `range_map.py` (a walk-test disturbance map) and
+  `range_dashboard.py` (every board on one page) were added; 57 count-lab
+  tests pass. A laptop hotspot gave only the older 228-byte HT CSI. The
+  numbers are in [docs/TESTING.md §5](docs/TESTING.md#5-results-log).
 
 ---
 
@@ -1192,6 +1235,7 @@ D:\ESP32C5_CSI\
 │   │   ├── activity.c/.h            coarse activity state + presence episodes (experimental)
 │   │   └── csi_gain.c/.h            receiver gain per packet, logging only (JSON agc, fft, gain_chg)
 │   └── test\                        host unit tests (MSVC or gcc), synthetic signals only
+├── step11_count_extender\       🧪 Step 08 + raw CSI over UDP + optional extender AP (count lab; first run 2026-11-20, no accuracy)
 ├── docs\
 │   ├── ARCHITECTURE.md              how the code runs, and how to change it safely
 │   ├── DECISIONS.md                 why each choice was made (D-numbers), with evidence and dates
@@ -1209,7 +1253,8 @@ D:\ESP32C5_CSI\
     ├── dashboard.py                 live dashboard server: serial port or --replay of a log
     ├── dashboard.html               the dashboard page (self-contained, offline)
     ├── sample_session.log           demo session for dashboard.py --replay (marked synthetic, not a measurement)
-    └── kconfig_matrix.py            compiles Step 10's main.c in 552 Kconfig switch combinations
+    ├── kconfig_matrix.py            compiles Step 10's main.c in 552 Kconfig switch combinations
+    └── count_lab\                   Step 11's labelling page, recorder and count trainer (README there)
 ```
 
 The nine Step 10 modules include no ESP-IDF headers at all. That is what
@@ -2246,6 +2291,85 @@ has run under gcc only; the MSVC runner has not been re-run since the
 `activity` suite was added (2026-10-16), nor since `gain` (2026-11-03).
 The current results are in *Verification status* at the top. A pass means the
 arithmetic is right. It does not mean any of it works on a person.
+
+---
+
+## Step 11 — count lab: stream raw CSI and label who is in the room (experimental) 🧪
+
+**Folder:** `step11_count_extender` (with `tools/count_lab/`)  **Prove:**
+nothing yet. It has **never run on a board**.
+
+Counting people needs training data: raw CSI recorded while someone writes
+down how many people were in the room. Step 08 prints only a summary line,
+and raw CSI does not fit through a 115200-baud serial console (about
+25 kB/s against 11.5 kB/s at Step 08's rate, D-178), so Step 11 is Step 08's
+detector plus three things (DECISIONS D-178):
+
+1. **Raw CSI over Wi-Fi (UDP).** A PC sends `CS11HELLO` to the board on
+   udp/5011 every 2 s. The board then sends that PC every CSI frame (a
+   32-byte header plus the raw bytes) and, once a second, the detector's
+   JSON line. No HELLO for 10 s and it stops. The format is in
+   `main/csi_stream.h`.
+2. **The detector only listens to the router.** Once the board has joined,
+   only frames from the router's BSSID reach the detector; everything else is
+   streamed, marked, and ignored by it. So recalibrate after the first flash.
+3. **An optional extender access point** (`CSI_EXTENDER`, **off by
+   default**): the board also broadcasts a Wi-Fi network and routes its
+   clients to yours, so their phones add CSI from other spots in the room.
+
+> ⚠️ **The extender is a second access point inside someone's network.**
+> With *Use the SAME SSID and password* (its default once you turn it on)
+> it is a rogue, "evil twin" access point: devices may roam onto it, and
+> the network's intrusion detection may flag it. On any office or managed
+> network, **get IT approval first**, whichever SSID you choose.
+
+One link can learn at best a **coarse count** (0 / 1 / 2 / 3+), not who
+sits in which seat: one antenna on 20 MHz sees neither distance nor
+direction inside a room (docs/research/2026-11-16_full_report.md §5.2). The
+labelling page records seats anyway, for a future multi-board setup.
+
+Build and flash on Ubuntu (ESP-IDF v6.1, DECISIONS D-170):
+
+```bash
+tools/linux_idf.sh idf step11_count_extender set-target esp32c5   # only if ~/esp-build/<repo>/step11_count_extender/sdkconfig does not exist yet
+tools/linux_idf.sh menuconfig step11_count_extender   # Wi-Fi SSID + password; sdkconfig stays in ~/esp-build
+tools/linux_idf.sh build step11_count_extender
+tools/linux_idf.sh idf step11_count_extender -p /dev/ttyACM0 flash -a   # your board's port: ls -l /dev/serial/by-id/
+```
+
+* The `set-target` line comes first because Step 11's `sdkconfig.defaults`
+  does not name the target (Step 10's does, D-08), and menuconfig before
+  it would configure the classic ESP32 (TESTING G6). Its `idf.py` call
+  (`-B <empty dir> -D SDKCONFIG=<that dir>/sdkconfig set-target esp32c5`)
+  was run on an empty scratch build dir on 2026-11-18: exit 0,
+  `CONFIG_IDF_TARGET="esp32c5"`. `set-target` refuses a build dir that
+  holds other files and regenerates `sdkconfig`, so run it only before
+  the first menuconfig. How the 2026-11-16 build got `esp32c5` is not
+  recorded.
+* **Name the port.** Without `ESPPORT=/dev/ttyACMn`, `tools/linux_idf.sh
+  flash` and `monitor` take the first Espressif USB device they find, which may be another project's
+  board. On Linux, opening the port also resets the board (TESTING G23).
+* `flash -a` writes every region; use it for a board's first flash and
+  after an `erase-flash` (TESTING G22).
+* On an 11ax router Step 11 already stops offering beamformee capability
+  (DECISIONS D-177), like Step 08.
+
+Then follow [`tools/count_lab/README.md`](tools/count_lab/README.md): read
+the board's IP from its boot log (`board IP a.b.c.d - stream: waiting for
+HELLO on udp/5011`), start `python3 tools/count_lab/lab_server.py --board
+a.b.c.d`, open `http://localhost:8811/`, draw the room, and tap the count
+while you record. `count_train.py` trains and scores a count model on the
+recorded sessions, always beside a majority-class baseline and never on a
+random split. Read that README's *Security* section first: the page has no
+password, and anyone on the network can take the board's stream over with
+one HELLO.
+
+> ⚠️ **Where this stands (2026-11-20).** Built with 0 warnings in 5 switch
+> combinations, and the count-lab tests pass (44 on 2026-11-19, 39 on
+> 2026-11-18), on Ubuntu only.
+> Rehearsed end to end against `tools/count_lab/fake_board.py`, which
+> generates synthetic CSI. **Never flashed, never run on a C5, and no count
+> accuracy measured** (docs/TESTING.md §5.2).
 
 ---
 

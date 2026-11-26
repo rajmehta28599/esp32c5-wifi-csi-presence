@@ -1,0 +1,10 @@
+# csi_stream.c is compiled only with CONFIG_CSI_STREAM_ENABLE; with it off,
+# csi_stream.h supplies inline no-op stubs.
+set(srcs "main.c")
+if(CONFIG_CSI_STREAM_ENABLE)
+    list(APPEND srcs "csi_stream.c")
+endif()
+idf_component_register(SRCS ${srcs}
+                       INCLUDE_DIRS "."
+                       REQUIRES esp_wifi esp_netif nvs_flash lwip esp_event esp_timer esp_driver_gpio
+                                esp_app_format)

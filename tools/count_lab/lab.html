@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Count Lab</title>
+<style>
+:root {
+  --bg: #f4f5f7; --panel: #ffffff; --ink: #16181d; --muted: #5d6470;
+  --line: #d8dbe1; --soft: #eceef2; --accent: #1f6feb; --accent-ink: #ffffff;
+  --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --rec: #d1242f;
+  --seat: #e7eefc; --seat-on: #1f6feb; --seat-on-ink: #fff;
+  --board: #8250df; --ap: #bf3989; --cell: #f8f9fb;
+  --shadow: 0 1px 2px rgba(0,0,0,.06), 0 1px 8px rgba(0,0,0,.04);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1115; --panel: #181b21; --ink: #e8eaee; --muted: #9aa3af;
+    --line: #2c313a; --soft: #222630; --accent: #4c8dff; --accent-ink: #0b0d10;
+    --ok: #3fb950; --warn: #d29922; --bad: #f85149; --rec: #ff5c5c;
+    --seat: #1e2a40; --seat-on: #4c8dff; --seat-on-ink: #0b0d10;
+    --board: #b083f0; --ap: #e26fb0; --cell: #1c1f26;
+    --shadow: none; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1115; --panel: #181b21; --ink: #e8eaee; --muted: #9aa3af;
+  --line: #2c313a; --soft: #222630; --accent: #4c8dff; --accent-ink: #0b0d10;
+  --ok: #3fb950; --warn: #d29922; --bad: #f85149; --rec: #ff5c5c;
+  --seat: #1e2a40; --seat-on: #4c8dff; --seat-on-ink: #0b0d10;
+  --board: #b083f0; --ap: #e26fb0; --cell: #1c1f26;
+  --shadow: none; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+header {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; z-index: 5;
+}
+header h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+  border-radius: 999px; background: var(--soft); color: var(--muted);
+  font-size: 13px; font-weight: 600; white-space: nowrap;
+}
+.pill .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.pill.ok { color: var(--ok); } .pill.bad { color: var(--bad); }
+.pill.warn { color: var(--warn); }
+.pill.rec { color: #fff; background: var(--rec); }
+#pLabel { color: var(--ink); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); font-size: 14px; }
+#pLabel.none { color: var(--warn); background: var(--soft); }
+nav { margin-left: auto; display: flex; gap: 4px; }
+@media (max-width: 520px) {
+  header { gap: 6px; padding: 6px 10px; }
+  header h1, .hideS { display: none; }
+  .pill { padding: 3px 8px; font-size: 12px; }
+  #pLabel { font-size: 13px; }
+  nav button { padding: 6px 10px; }
+}
+nav button {
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  padding: 8px 16px; border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer;
+}
+nav button[aria-selected="true"] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+main { padding: 16px; max-width: 1400px; margin: 0 auto; }
+.tab[hidden] { display: none !important; }
+.cols { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 1000px) {
+  .cols { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: start; }
+}
+.stack { display: grid; gap: 16px; min-width: 0; }
+.card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; box-shadow: var(--shadow); min-width: 0;
+}
+.card h2 {
+  font-size: 13px; text-transform: uppercase; letter-spacing: .6px;
+  color: var(--muted); margin: 0 0 10px; font-weight: 700;
+}
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+button.btn {
+  font: inherit; font-weight: 650; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--soft); color: var(--ink);
+  min-height: 48px; padding: 0 18px; touch-action: manipulation;
+}
+button.btn:active { transform: translateY(1px); }
+button.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button.btn.danger { background: var(--rec); color: #fff; border-color: var(--rec); }
+button.btn:disabled { opacity: .45; cursor: default; }
+input[type=text], input[type=number] {
+  font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px 12px; min-height: 44px; min-width: 0;
+}
+/* banner */
+#banner { padding: 18px 20px; border-left: 8px solid var(--line); }
+#banner.on { border-left-color: var(--accent); }
+#banner.none { border-left-color: var(--warn); }
+#bigCount { font-size: clamp(40px, 9vw, 72px); font-weight: 800; line-height: 1; letter-spacing: -1px; }
+#bigSub { font-size: 20px; font-weight: 600; margin-top: 6px; }
+#bigMeta { margin-top: 8px; }
+.suggest[hidden] { display: none; }
+.suggest { display: inline-block; margin-top: 8px; padding: 4px 10px; border-radius: 8px; background: var(--soft); font-size: 14px; }
+.suggest.diff { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--ink); }
+/* count buttons */
+#countBtns { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+#countBtns button {
+  min-height: 72px; font-size: 28px; font-weight: 800; padding: 0;
+}
+#countBtns button.sel { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.stepper { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-wrap: wrap; }
+.stepper button.btn { width: 64px; min-height: 56px; font-size: 28px; padding: 0; }
+#countN { font-size: 32px; font-weight: 800; min-width: 56px; text-align: center; font-variant-numeric: tabular-nums; }
+#countN.sel { color: var(--accent); }
+@media (max-width: 520px) {
+  #countBtns { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #countBtns button { min-height: 64px; }
+}
+.walk { display: flex; align-items: center; gap: 14px; }
+.walk button.btn { width: 72px; min-height: 64px; font-size: 32px; padding: 0; }
+#walkN { font-size: 40px; font-weight: 800; min-width: 48px; text-align: center; }
+/* seat grid */
+.gridwrap { overflow-x: auto; padding-bottom: 4px; }
+.grid { display: grid; gap: 3px; margin: 0 auto; width: 100%; }
+.cell {
+  aspect-ratio: 1; background: var(--cell); border: 1px dashed var(--line); border-radius: 6px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; color: var(--muted); user-select: none;
+  overflow: hidden; line-height: 1.05; text-align: center; padding: 1px;
+}
+.edit .cell { cursor: pointer; }
+.cell.seat { background: var(--seat); border: 2px solid var(--seat-on); color: var(--ink); cursor: pointer; border-style: solid; }
+.cell.seat.on { background: var(--seat-on); color: var(--seat-on-ink); }
+.cell.seat small { font-weight: 500; font-size: 10px; opacity: .85; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cell.board { background: var(--board); color: #fff; border: 0; }
+.cell.ap { background: var(--ap); color: #fff; border: 0; }
+/* seat chips: big touch targets on phones (the grid stays as the map) */
+#seatChips { display: none; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#seatChips button.btn { min-height: 48px; min-width: 64px; padding: 0 14px; }
+#seatChips button.btn.on { background: var(--seat-on); color: var(--seat-on-ink); border-color: var(--seat-on); }
+@media (max-width: 520px) { #seatChips { display: flex; } }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin-top: 8px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+.note {
+  border: 1px solid var(--line); border-left: 4px solid var(--warn); background: var(--panel);
+  padding: 10px 14px; border-radius: 8px; font-size: 14px;
+}
+/* live */
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
+.tile { background: var(--soft); border-radius: 10px; padding: 8px 10px; min-width: 0; }
+.tile b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile span { font-size: 12px; color: var(--muted); }
+#wf { width: 100%; height: 160px; display: block; border-radius: 8px; background: #0b0d12; image-rendering: pixelated; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; }
+.tablewrap { overflow-x: auto; }
+code, pre { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12px; }
+pre { background: var(--soft); padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; margin: 8px 0 0; max-height: 140px; overflow: auto; }
+.tools { display: flex; gap: 6px; flex-wrap: wrap; }
+.tools label {
+  display: inline-flex; align-items: center; gap: 6px; padding: 10px 14px; min-height: 44px;
+  border: 1px solid var(--line); border-radius: 10px; cursor: pointer; font-weight: 600; background: var(--soft);
+}
+.tools input { accent-color: var(--accent); }
+.tools label:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+.dims { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+.dims label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.dims input { width: 100px; }
+.seatlist { display: grid; gap: 6px; margin-top: 10px; }
+.seatlist div { display: grid; grid-template-columns: 48px minmax(0,1fr) 70px; gap: 8px; align-items: center; }
+#toast {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 20;
+  background: var(--ink); color: var(--panel); padding: 10px 16px; border-radius: 10px;
+  font-weight: 600; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: calc(100% - 32px);
+}
+#toast.show { opacity: 1; }
+kbd { font-family: inherit; font-size: 12px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--soft); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Count Lab</h1>
+  <span id="pConn" class="pill"><span class="dot"></span><span>connecting</span></span>
+  <span id="pBoard" class="pill"><span class="dot"></span><span>board: ?</span></span>
+  <span id="pRec" class="pill"><span class="dot"></span><span>not recording</span></span>
+  <span id="pLabel" class="pill none" title="label in force"><span>no label</span></span>
+  <nav role="tablist">
+    <button role="tab" id="tbLabel" aria-selected="true">Label</button>
+    <button role="tab" id="tbLayout" aria-selected="false">Layout</button>
+  </nav>
+</header>
+
+<main>
+<!-- ================================================= LABEL TAB -->
+<section class="tab" id="tabLabel">
+ <div class="cols">
+  <div class="stack">
+    <div class="card none" id="banner">
+      <div id="bigCount">No label</div>
+      <div id="bigSub">Tap the number of people in the room</div>
+      <div id="bigMeta" class="muted small">&nbsp;</div>
+      <div id="suggest" class="suggest" hidden></div>
+    </div>
+
+    <div class="card">
+      <h2>People in the room (seated + walking) <span class="muted small" style="text-transform:none;letter-spacing:0">keys <kbd>0</kbd>-<kbd>6</kbd>, <kbd>+</kbd> / <kbd>-</kbd></span></h2>
+      <div id="countBtns"></div>
+      <div class="stepper">
+        <button class="btn" id="countMinus" aria-label="one person fewer">&minus;</button>
+        <div id="countN" aria-live="polite">?</div>
+        <button class="btn" id="countPlus" aria-label="one person more">+</button>
+        <span class="muted small">exact count, any number up to 50 (use this for 7 or more)</span>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" id="btnFollow" title="Let the occupied seats + walkers set the count">Count = seats + walking</button>
+        <span class="muted small" id="followInfo"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Walking now <span class="muted small" style="text-transform:none;letter-spacing:0">keys <kbd>W</kbd> + / <kbd>S</kbd> -</span></h2>
+      <div class="walk">
+        <button class="btn" id="walkMinus" aria-label="one fewer walking">&minus;</button>
+        <div id="walkN">0</div>
+        <button class="btn" id="walkPlus" aria-label="one more walking">+</button>
+        <span class="muted small" id="walkWarn"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Seats: tap who is sitting <span class="muted small" style="text-transform:none;letter-spacing:0">keys <kbd>Shift</kbd>+<kbd>1</kbd>-<kbd>9</kbd> = S1-S9</span></h2>
+      <div class="gridwrap"><div class="grid" id="labelGrid"></div></div>
+      <div id="seatChips"></div>
+      <div class="legend">
+        <span><i style="background:var(--seat-on)"></i>occupied</span>
+        <span><i style="background:var(--seat);border:2px solid var(--seat-on)"></i>empty seat</span>
+        <span><i style="background:var(--board)"></i>C5 board</span>
+        <span><i style="background:var(--ap)"></i>AP / router</span>
+      </div>
+      <p class="muted small" id="noSeats" hidden>No seats yet: draw them on the <a href="#layout">Layout</a> tab. Counting works without seats.</p>
+    </div>
+
+    <div class="note">One C5 link can learn a rough count, not exact seats; seat clicks are kept for when more nodes are added.</div>
+  </div>
+
+  <div class="stack">
+    <div class="card">
+      <h2>Recording session</h2>
+      <div class="row">
+        <input type="text" id="notes" placeholder="Session notes (room, door, who labels)" style="flex:1 1 220px" maxlength="2000">
+        <button class="btn primary" id="btnStart">Start recording</button>
+        <button class="btn danger" id="btnStop" hidden>Stop</button>
+      </div>
+      <div class="tiles" style="margin-top:12px">
+        <div class="tile"><b id="sElapsed">--:--</b><span>elapsed</span></div>
+        <div class="tile"><b id="sRecords">0</b><span>records</span></div>
+        <div class="tile"><b id="sLabels">0</b><span>label events</span></div>
+        <div class="tile"><b id="sSize">0 B</b><span>csi.bin</span></div>
+      </div>
+      <p class="muted small" id="sDir" style="margin:8px 0 0;word-break:break-all">Labels you tap before Start are held and written when recording starts.</p>
+    </div>
+
+    <div class="card">
+      <h2>Corrections <span class="muted small" style="text-transform:none;letter-spacing:0">keys <kbd>U</kbd> undo, <kbd>X</kbd> not sure</span></h2>
+      <div class="row">
+        <button class="btn" id="btnUndo">Undo last label</button>
+        <button class="btn" id="btnUnsure" title="Marks the time from now as unlabelled until you set a count again">Not sure: unlabel</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input type="text" id="noteText" placeholder="Note (e.g. door opened, someone on the phone)" style="flex:1 1 220px" maxlength="500">
+        <button class="btn" id="btnNote">Add note</button>
+      </div>
+      <p class="muted small" style="margin:10px 0 0">Undo never deletes: it records the previous label again, stamped now.</p>
+    </div>
+
+    <div class="card">
+      <h2>Live from the board</h2>
+      <div class="tiles">
+        <div class="tile"><b id="lRate">-</b><span>packets/s</span></div>
+        <div class="tile"><b id="lRssi">-</b><span>RSSI dBm</span></div>
+        <div class="tile"><b id="lDrops">-</b><span>dropped (seq gaps)</span></div>
+        <div class="tile"><b id="lBad">-</b><span>bad datagrams</span></div>
+      </div>
+      <h2 style="margin-top:14px">Detector (board's JSON line)</h2>
+      <div class="tiles">
+        <div class="tile"><b id="dPresent">-</b><span>present</span></div>
+        <div class="tile"><b id="dMotion">-</b><span>motion_sd</span></div>
+        <div class="tile"><b id="dDev">-</b><span>dev_sd</span></div>
+        <div class="tile"><b id="dState">-</b><span>board state</span></div>
+      </div>
+      <h2 style="margin-top:14px">Amplitude waterfall <span class="muted small" style="text-transform:none;letter-spacing:0">(newest at the bottom; left strip = your label)</span></h2>
+      <canvas id="wf" width="70" height="160"></canvas>
+      <div class="muted small" id="wfInfo" style="margin-top:4px">&nbsp;</div>
+      <h2 style="margin-top:14px">Sources</h2>
+      <div class="tablewrap"><table>
+        <thead><tr><th>MAC</th><th>pkt/s</th><th>flags</th><th>RSSI</th><th>bytes</th><th>age s</th></tr></thead>
+        <tbody id="srcBody"><tr><td colspan="6" class="muted">no CSI yet</td></tr></tbody>
+      </table></div>
+      <details style="margin-top:10px"><summary class="muted small">raw detector JSON</summary><pre id="jsRaw">-</pre></details>
+    </div>
+    <p class="muted small" style="margin:0 4px">Privacy: this records radio measurements and your labels (counts, seat ids, notes) only. No camera, no microphone, no names needed. Data stays in the session folder on this computer.</p>
+  </div>
+ </div>
+</section>
+
+<!-- ================================================= LAYOUT TAB -->
+<section class="tab" id="tabLayout" hidden>
+ <div class="cols">
+  <div class="stack">
+    <div class="card">
+      <h2>Room grid</h2>
+      <div class="dims">
+        <label>columns <input type="number" id="lyCols" min="1" max="60"></label>
+        <label>rows <input type="number" id="lyRows" min="1" max="60"></label>
+        <label>cell size (m) <input type="number" id="lyCell" min="0.05" max="20" step="0.05"></label>
+        <span class="muted small" id="lyDims"></span>
+      </div>
+      <h2 style="margin-top:14px">Tap a cell to place</h2>
+      <div class="tools" id="lyTools">
+        <label><input type="radio" name="tool" value="seat" checked> Seat</label>
+        <label><input type="radio" name="tool" value="board"> C5 board</label>
+        <label><input type="radio" name="tool" value="ap"> AP / router</label>
+        <label><input type="radio" name="tool" value="erase"> Erase</label>
+      </div>
+      <div class="gridwrap" style="margin-top:12px"><div class="grid edit" id="layoutGrid"></div></div>
+      <div class="legend">
+        <span><i style="background:var(--seat);border:2px solid var(--seat-on)"></i>seat</span>
+        <span><i style="background:var(--board)"></i>C5 board</span>
+        <span><i style="background:var(--ap)"></i>AP / router</span>
+      </div>
+    </div>
+  </div>
+  <div class="stack">
+    <div class="card">
+      <h2>Seats</h2>
+      <p class="muted small" style="margin:0">Seat taps place a seat (ids S1, S2, ... in order). Tap a seat again to remove it. Names are optional (desk, sofa, ...).</p>
+      <div class="seatlist" id="seatList"></div>
+      <div class="row" style="margin-top:14px">
+        <button class="btn primary" id="btnSave">Save layout</button>
+        <button class="btn" id="btnRevert">Revert</button>
+        <span class="small" id="lyStatus"></span>
+      </div>
+    </div>
+    <div class="note">One C5 link can learn a rough count, not exact seats; seat clicks are kept for when more nodes are added. Where the board and the AP stand matters: people between them change the signal most.</div>
+  </div>
+ </div>
+</section>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const MAX_BTN = 6;           // buttons 0..6; the stepper reaches MAX_COUNT
+const MAX_COUNT = 50;       // = lab_server.py MAX_COUNT
+
+// ---------------------------------------------------------------- state
+let layout = null;          // saved layout from the server
+let draft = null;           // layout being edited
+let draftDirty = false;
+const st = { count: null, explicit: false, walking: 0, seats: new Set(), labelT: null };
+let serverLabel = null;     // label in force on the server
+let lastEventT = 0;         // server time of our last label response
+let pending = 0;            // label POSTs in flight
+let snap = null, snapAt = 0, clockOff = 0;
+let session = { active: false };
+
+// ---------------------------------------------------------------- utils
+function toast(msg, ms = 1800) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), ms);
+}
+async function api(method, path, body) {
+  // every POST/PUT carries a JSON body and Content-Type: the server
+  // refuses anything else (a cross-site form cannot send it)
+  const opt = { method, cache: "no-store" };
+  if (method !== "GET") {
+    opt.headers = { "Content-Type": "application/json" };
+    opt.body = JSON.stringify(body || {});
+  }
+  const r = await fetch(path, opt);
+  let j = null; try { j = await r.json(); } catch (e) { /* empty */ }
+  if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+  return j;
+}
+function fmtDur(s) {
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
+  const p = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${p(m)}:${p(x)}` : `${p(m)}:${p(x)}`;
+}
+function fmtBytes(b) {
+  if (b < 1024) return b + " B";
+  if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+  return (b / 1048576).toFixed(1) + " MB";
+}
+const serverNow = () => Date.now() / 1000 - clockOff;
+const countText = (c) => c === null || c === undefined ? "?" : String(c);
+const isTyping = (el) => el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+
+// ---------------------------------------------------------------- tabs
+function showTab(name) {
+  const lay = name === "layout";
+  $("tabLabel").hidden = lay; $("tabLayout").hidden = !lay;
+  $("tbLabel").setAttribute("aria-selected", String(!lay));
+  $("tbLayout").setAttribute("aria-selected", String(lay));
+  if (lay) renderLayoutEditor();
+}
+$("tbLabel").onclick = () => { history.replaceState(null, "", "#label"); showTab("label"); };
+$("tbLayout").onclick = () => { history.replaceState(null, "", "#layout"); showTab("layout"); };
+window.addEventListener("hashchange", () => showTab(location.hash === "#layout" ? "layout" : "label"));
+
+// ---------------------------------------------------------------- grid drawing
+function gridInto(el, lay, opts) {
+  el.innerHTML = "";
+  // cells shrink with the screen (down to 24 px, then the grid scrolls)
+  el.style.gridTemplateColumns = `repeat(${lay.cols}, minmax(24px, 64px))`;
+  el.style.maxWidth = (lay.cols * 67) + "px";
+  el.style.minWidth = (lay.cols * 27) + "px";
+  const at = {};
+  for (const s of lay.seats) at[s.col + "," + s.row] = s;
+  for (let r = 0; r < lay.rows; r++) {
+    for (let c = 0; c < lay.cols; c++) {
+      const d = document.createElement("div");
+      d.className = "cell";
+      const s = at[c + "," + r];
+      const isB = lay.board && lay.board.col === c && lay.board.row === r;
+      const isA = lay.ap && lay.ap.col === c && lay.ap.row === r;
+      if (s) {
+        d.classList.add("seat");
+        if (opts.occupied && opts.occupied.has(s.id)) d.classList.add("on");
+        d.innerHTML = `<span>${escapeHtml(s.id)}</span>` + (s.name ? `<small>${escapeHtml(s.name)}</small>` : "");
+        d.title = s.name ? `${s.id} ${s.name}` : s.id;
+      } else if (isB) { d.classList.add("board"); d.textContent = "C5"; d.title = "C5 board"; }
+      else if (isA) { d.classList.add("ap"); d.textContent = "AP"; d.title = "access point"; }
+      if (s && isB) d.style.outline = "3px solid var(--board)";
+      if (s && isA) d.style.outline = "3px solid var(--ap)";
+      d.onclick = () => opts.onClick(c, r, s);
+      el.appendChild(d);
+    }
+  }
+}
+function escapeHtml(s) { return s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch])); }
+
+// ---------------------------------------------------------------- labelling
+function seatsSuggest() { return st.seats.size + st.walking; }
+
+function renderLabel() {
+  // count buttons
+  const btns = $("countBtns").children;
+  for (const b of btns) {
+    const k = +b.dataset.k;
+    const sel = st.count !== null && st.count === k && serverLabel;
+    b.classList.toggle("sel", !!sel);
+  }
+  $("countN").textContent = countText(st.count);
+  $("countN").classList.toggle("sel", !!(serverLabel && st.count !== null));
+  $("walkN").textContent = st.walking;
+  $("walkWarn").textContent = (st.count !== null && st.walking > st.count) ? "more walking than people?" : "";
+  const sug = seatsSuggest();
+  $("followInfo").textContent = st.explicit ? `you set the count; seats + walking = ${sug}` : `count follows seats + walking (${sug})`;
+  if (layout) {
+    gridInto($("labelGrid"), layout, { occupied: st.seats, onClick: (c, r, s) => { if (s) toggleSeat(s.id); } });
+    $("noSeats").hidden = layout.seats.length > 0;
+    const chips = $("seatChips");
+    chips.innerHTML = "";
+    for (const s of layout.seats) {
+      const b = document.createElement("button");
+      b.className = "btn" + (st.seats.has(s.id) ? " on" : "");
+      b.textContent = s.name ? `${s.id} ${s.name}` : s.id;
+      b.setAttribute("aria-pressed", String(st.seats.has(s.id)));
+      b.onclick = () => toggleSeat(s.id);
+      chips.appendChild(b);
+    }
+  }
+  // banner
+  const ban = $("banner");
+  const L = serverLabel;
+  const pl = $("pLabel");
+  pl.className = "pill" + (L ? "" : " none");
+  pl.lastChild.textContent = !L ? "no label" : (L.count === null ? "? people" : `${L.count} ${L.count === 1 ? "person" : "people"}`) + ` · ${L.walking} walking`;
+  if (!L) {
+    ban.className = "card none";
+    $("bigCount").textContent = "No label";
+    $("bigSub").textContent = session.active ? "Unlabelled: tap the number of people in the room" : "Tap the number of people in the room";
+    $("suggest").hidden = true;
+  } else {
+    ban.className = "card on";
+    const c = L.count;
+    $("bigCount").textContent = c === null ? "? people" : `${countText(c)} ${c === 1 ? "person" : "people"}`;
+    const seated = L.seats.length;
+    const parts = [`${L.walking} walking`];
+    parts.push(seated ? `${seated} in seats ${L.seats.join(", ")}` : "no seat marked");
+    $("bigSub").textContent = parts.join(" · ");
+    const sg = $("suggest");
+    const s2 = seated + L.walking;
+    sg.hidden = false;
+    sg.classList.toggle("diff", c !== null && s2 !== c);
+    sg.textContent = c !== null && s2 !== c
+      ? `Your count ${countText(c)} wins; seats + walking say ${s2}`
+      : `Seats + walking: ${s2}`;
+  }
+  updateMeta();
+  $("btnUndo").disabled = !(snap && snap.can_undo);
+}
+function updateMeta() {
+  const L = serverLabel;
+  let t = "";
+  if (L && L.t) t = `label set ${fmtDur(serverNow() - L.t)} ago`;
+  if (!session.active) t += (t ? " · " : "") + "NOT RECORDING: labels are held, not saved";
+  $("bigMeta").textContent = t || " ";
+}
+
+async function sendLabel(extra = {}) {
+  const ids = new Set(layout ? layout.seats.map((x) => x.id) : []);
+  const body = { event: "set", count: st.count, walking: st.walking, seats: [...st.seats].filter((x) => ids.has(x)), ...extra };
+  pending++;
+  try {
+    const j = await api("POST", "/api/label", body);
+    applyServerLabel(j.label, j.event && j.event.t);
+  } catch (e) { toast("Label not sent: " + e.message, 3500); }
+  finally { pending--; }
+}
+function applyServerLabel(L, evT) {
+  if (evT) lastEventT = Math.max(lastEventT, evT);
+  serverLabel = L || null;
+  if (L) {
+    st.count = L.count; st.walking = L.walking; st.seats = new Set(L.seats); st.labelT = L.t;
+  } else {
+    st.count = null; st.walking = 0; st.seats = new Set(); st.explicit = false; st.labelT = null;
+  }
+  renderLabel();
+}
+function setCount(k) { st.count = Math.max(0, Math.min(MAX_COUNT, k)); st.explicit = true; sendLabel(); }
+function stepCount(d) { setCount((st.count === null ? 0 : st.count) + d); }
+function setWalking(w) {
+  w = Math.max(0, Math.min(50, w));
+  if (w === st.walking && serverLabel) return;
+  st.walking = w;
+  if (!st.explicit) st.count = seatsSuggest();
+  sendLabel();
+}
+function toggleSeat(id) {
+  if (st.seats.has(id)) st.seats.delete(id); else st.seats.add(id);
+  if (!st.explicit) st.count = seatsSuggest();
+  sendLabel();
+}
+for (let k = 0; k <= MAX_BTN; k++) {
+  const b = document.createElement("button");
+  b.className = "btn"; b.dataset.k = k; b.textContent = k;
+  b.onclick = () => setCount(k);
+  $("countBtns").appendChild(b);
+}
+$("countPlus").onclick = () => stepCount(1);
+$("countMinus").onclick = () => stepCount(-1);
+$("walkPlus").onclick = () => setWalking(st.walking + 1);
+$("walkMinus").onclick = () => setWalking(st.walking - 1);
+$("btnFollow").onclick = () => { st.explicit = false; st.count = seatsSuggest(); sendLabel(); };
+async function doUndo() {
+  try { const j = await api("POST", "/api/undo"); st.explicit = true; applyServerLabel(j.label, j.event && j.event.t); toast("Undone (previous label recorded again)"); }
+  catch (e) { toast(e.message); }
+}
+async function doUnsure() {
+  try { const j = await api("POST", "/api/label", { event: "stop", note: "unsure" }); applyServerLabel(null, j.event && j.event.t); toast("Unlabelled until you set a count"); }
+  catch (e) { toast(e.message); }
+}
+$("btnUndo").onclick = doUndo;
+$("btnUnsure").onclick = doUnsure;
+$("btnNote").onclick = async () => {
+  const n = $("noteText").value.trim(); if (!n) return;
+  try { await api("POST", "/api/label", { event: "note", note: n }); $("noteText").value = ""; toast("Note saved"); }
+  catch (e) { toast(e.message); }
+};
+document.addEventListener("keydown", (e) => {
+  if (isTyping(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if ($("tabLabel").hidden) return;
+  // Shift+1..9 toggles seat S1..S9 (e.code: the layout-independent key)
+  const dm = /^Digit([1-9])$/.exec(e.code || "");
+  if (e.shiftKey && dm) {
+    const id = "S" + dm[1];
+    if (layout && layout.seats.some((x) => x.id === id)) toggleSeat(id); else toast(`no seat ${id}`);
+    e.preventDefault(); return;
+  }
+  if (e.key.length === 1 && e.key >= "0" && e.key <= String(MAX_BTN)) { setCount(+e.key); e.preventDefault(); }
+  else if (e.key === "+" || e.key === "=") { stepCount(1); e.preventDefault(); }
+  else if (e.key === "-" || e.key === "_") { stepCount(-1); e.preventDefault(); }
+  else if (e.key === "w" || e.key === "W") { setWalking(st.walking + 1); e.preventDefault(); }
+  else if (e.key === "s" || e.key === "S") { setWalking(st.walking - 1); e.preventDefault(); }
+  else if (e.key === "u" || e.key === "U") { if (snap && snap.can_undo) doUndo(); e.preventDefault(); }
+  else if (e.key === "x" || e.key === "X") { if (serverLabel) doUnsure(); e.preventDefault(); }
+});
+
+// ---------------------------------------------------------------- session
+$("btnStart").onclick = async () => {
+  try { const s = await api("POST", "/api/session/start", { notes: $("notes").value }); session = s; renderSession(); toast("Recording " + s.name); }
+  catch (e) { toast("Start failed: " + e.message, 3500); }
+};
+$("btnStop").onclick = async () => {
+  if (!confirm("Stop recording this session?")) return;
+  try { const s = await api("POST", "/api/session/stop"); session = { active: false }; applyServerLabel(null); renderSession(); toast("Saved " + s.name); }
+  catch (e) { toast("Stop failed: " + e.message, 3500); }
+};
+function renderSession() {
+  const a = session.active;
+  $("btnStart").hidden = a; $("btnStop").hidden = !a;
+  $("notes").disabled = a;
+  const p = $("pRec");
+  p.className = "pill" + (a ? " rec" : "");
+  p.lastChild.textContent = a ? "REC " + fmtDur(serverNow() - session.started) : "not recording";
+  if (a && snap && snap.write_err) { p.className = "pill bad"; p.lastChild.textContent = "REC: WRITE ERROR"; }
+  if (a) {
+    $("sElapsed").textContent = fmtDur(serverNow() - session.started);
+    $("sRecords").textContent = session.records.toLocaleString();
+    $("sLabels").textContent = session.labels;
+    $("sSize").textContent = fmtBytes(session.bytes);
+    $("sDir").textContent = "Folder: " + session.dir + (snap && snap.write_err ? ` · ${snap.write_err} write errors, last: ${snap.write_err_msg} (data is NOT being saved)` : "");
+  } else {
+    $("sElapsed").textContent = "--:--";
+    $("sDir").textContent = "Labels you tap before Start are held and written when recording starts.";
+  }
+  updateMeta();
+}
+setInterval(() => { if (session.active) { const t = fmtDur(serverNow() - session.started); $("sElapsed").textContent = t; if (!(snap && snap.write_err)) $("pRec").lastChild.textContent = "REC " + t; } updateMeta(); checkStale(); }, 500);
+
+// ---------------------------------------------------------------- live
+// text, plus an optional detail (the board IP) hidden on phones
+function setPill(id, cls, text, detail) {
+  const p = $(id); p.className = "pill " + cls;
+  const t = p.lastChild;
+  t.textContent = text;
+  if (detail) { const d = document.createElement("span"); d.className = "hideS"; d.textContent = " · " + detail; t.appendChild(d); }
+}
+function checkStale() {
+  if (!snapAt) return;
+  if (Date.now() - snapAt > 4000) setPill("pConn", "bad", "server lost");
+}
+function onSnap(s) {
+  snap = s; snapAt = Date.now(); clockOff = Date.now() / 1000 - s.now;
+  setPill("pConn", "ok", "server");
+  const age = s.last_pkt_age;
+  const bip = s.board.split(":")[0];
+  $("pBoard").title = "board " + s.board;
+  if (age !== null && age < 2) setPill("pBoard", "ok", "streaming", bip);
+  else if (s.hello_err) setPill("pBoard", "bad", "HELLO failed: " + s.hello_err);
+  else setPill("pBoard", "warn", age === null ? "no CSI yet" : `no CSI for ${Math.round(age)} s`, bip);
+  $("lRate").textContent = s.rate.toFixed(1);
+  $("lRssi").textContent = s.rssi_ema === null ? "-" : s.rssi_ema.toFixed(0);
+  const tot = s.cs11 + s.drops;
+  $("lDrops").textContent = s.drops + (tot ? ` (${(100 * s.drops / tot).toFixed(1)}%)` : "");
+  $("lBad").textContent = s.bad + (s.reboots ? ` · ${s.reboots} restarts` : "");
+  const js = s.js || {};
+  $("dPresent").textContent = js.present === undefined || js.present === null ? "-" : (js.present ? "yes" : "no");
+  $("dMotion").textContent = js.motion_sd ?? "-";
+  $("dDev").textContent = js.dev_sd ?? "-";
+  $("dState").textContent = js.state ?? "-";
+  $("jsRaw").textContent = s.js ? JSON.stringify(s.js) + `\n(${s.js_age} s ago)` : "no JS11 line yet";
+  const tb = $("srcBody");
+  if (!s.sources.length) tb.innerHTML = '<tr><td colspan="6" class="muted">no CSI yet</td></tr>';
+  else tb.innerHTML = s.sources.map((x) => {
+    const f = [];
+    if (x.flags & 1) f.push("AP"); if (x.flags & 2) f.push("detector"); if (x.flags & 4) f.push("ext client");
+    return `<tr><td><code>${x.mac}</code></td><td>${x.rate.toFixed(1)}</td><td>${f.join(", ") || "-"}</td><td>${x.rssi ?? "-"}</td><td>${x.csi_len}</td><td>${x.age}</td></tr>`;
+  }).join("");
+  session = s.session;
+  renderSession();
+  // label sync (another device may label too); ignore while our POSTs fly
+  if (!pending && s.now >= lastEventT) {
+    const L = s.label;
+    const same = (L === null && serverLabel === null) || (L && serverLabel && L.t === serverLabel.t);
+    if (!same) { if (L) st.explicit = L.count !== L.seats.length + L.walking; applyServerLabel(L); }
+  }
+  $("btnUndo").disabled = !s.can_undo;
+  // polling (/api/state) repeats the last SSE row for up to 2 s: skip a
+  // row identical to the previous one, so the time scale stays true
+  if (s.amp) {
+    const key = s.amp_n + ":" + s.amp.join(",");
+    if (key !== wfLastKey) { wfLastKey = key; wfRow(s.amp, s.amp_n, s.amp_len); }
+  }
+  if (layoutRev === null) layoutRev = s.layout_rev;
+  else if (s.layout_rev !== layoutRev) { layoutRev = s.layout_rev; reloadLayout(); }
+}
+// another device saved the layout: take it (keep an unsaved draft here)
+let layoutRev = null;
+async function reloadLayout() {
+  try {
+    layout = await api("GET", "/api/layout");
+    if (!draftDirty) { draft = clone(layout); if (!$("tabLayout").hidden) renderLayoutEditor(); }
+    renderLabel();
+  } catch (e) { /* next snapshot retries */ }
+}
+
+// waterfall
+const wf = $("wf"), wctx = wf.getContext("2d");
+let wfMax = 1, wfBins = 0, wfLastKey = null;
+const wfTimes = [];         // arrival times of the last rows (rate caption)
+function ramp(x) {               // dark blue -> teal -> yellow
+  x = Math.max(0, Math.min(1, x));
+  const stops = [[11, 13, 40], [30, 90, 160], [30, 170, 150], [150, 210, 80], [250, 230, 60]];
+  const p = x * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(p)), f = p - i;
+  return stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
+}
+const labelColors = ["#6e7681", "#2f81f7", "#3fb950", "#d29922", "#db61a2", "#a371f7", "#f85149"];
+function wfRow(amp, n, len) {
+  const W = 6 + amp.length;
+  if (wf.width !== W || wfBins !== amp.length) { wf.width = W; wfBins = amp.length; wctx.fillStyle = "#0b0d12"; wctx.fillRect(0, 0, W, wf.height); }
+  const mx = Math.max(...amp);
+  wfMax = Math.max(mx, wfMax * 0.995);
+  wctx.drawImage(wf, 0, 1, W, wf.height - 1, 0, 0, W, wf.height - 1);
+  const img = wctx.createImageData(W, 1);
+  const L = serverLabel;
+  const lc = L && L.count !== null ? labelColors[Math.min(L.count, 6)] : "#0b0d12";
+  const lr = [1, 3, 5].map((i) => parseInt(lc.slice(i, i + 2), 16));
+  for (let x = 0; x < W; x++) {
+    let c;
+    if (x < 4) c = lr; else if (x < 6) c = [11, 13, 18]; else c = ramp(amp[x - 6] / wfMax);
+    img.data.set([c[0], c[1], c[2], 255], x * 4);
+  }
+  wctx.putImageData(img, 0, wf.height - 1);
+  wfTimes.push(Date.now()); if (wfTimes.length > 10) wfTimes.shift();
+  let rate = 0;
+  if (wfTimes.length >= 2) rate = (wfTimes.length - 1) / Math.max(0.001, (wfTimes[wfTimes.length - 1] - wfTimes[0]) / 1000);
+  const span = rate > 0 ? `${rate.toFixed(1)} rows/s (~${Math.round(wf.height / rate)} s shown)` : "rate: measuring";
+  $("wfInfo").textContent = `${amp.length} bins of ${len}-byte CSI · mean of ${n} packets per row · ${span}`;
+}
+
+// Server-Sent Events at 4 Hz; "?poll" in the URL (or no EventSource, or
+// repeated SSE errors) falls back to polling /api/state once a second.
+let polling = false;
+function startPolling() { if (polling) return; polling = true; setInterval(poll, 1000); }
+function connect() {
+  if (/[?&]poll\b/.test(location.search) || !window.EventSource) return startPolling();
+  let errs = 0;
+  const es = new EventSource("/api/stream");
+  es.onmessage = (m) => { errs = 0; try { onSnap(JSON.parse(m.data)); } catch (e) { /* skip */ } };
+  es.onerror = () => {
+    setPill("pConn", "warn", "reconnecting");
+    if (++errs >= 5) { es.close(); startPolling(); }
+  };
+}
+async function poll() {
+  try { onSnap(await api("GET", "/api/state")); } catch (e) { setPill("pConn", "bad", "server lost"); }
+}
+
+// ---------------------------------------------------------------- layout editor
+const clone = (o) => JSON.parse(JSON.stringify(o));
+function tool() { return document.querySelector('input[name="tool"]:checked').value; }
+function nextSeatId() {
+  let n = 0;
+  for (const s of draft.seats) { const m = /^S(\d+)$/.exec(s.id); if (m) n = Math.max(n, +m[1]); }
+  return "S" + (n + 1);
+}
+function markDirty(d = true) {
+  draftDirty = d;
+  $("lyStatus").textContent = d ? "unsaved changes" : "saved";
+  $("lyStatus").style.color = d ? "var(--warn)" : "var(--ok)";
+}
+function renderLayoutEditor() {
+  if (!draft) return;
+  $("lyCols").value = draft.cols; $("lyRows").value = draft.rows; $("lyCell").value = draft.cell_m;
+  $("lyDims").textContent = `room ${(draft.cols * draft.cell_m).toFixed(1)} m × ${(draft.rows * draft.cell_m).toFixed(1)} m`;
+  gridInto($("layoutGrid"), draft, { onClick: onLayoutCell });
+  const list = $("seatList");
+  list.innerHTML = draft.seats.length ? "" : '<span class="muted small">no seats</span>';
+  for (const s of draft.seats) {
+    const row = document.createElement("div");
+    const inp = document.createElement("input");
+    inp.type = "text"; inp.value = s.name; inp.maxLength = 64; inp.placeholder = "name (optional)";
+    inp.oninput = () => { s.name = inp.value; markDirty(); gridInto($("layoutGrid"), draft, { onClick: onLayoutCell }); };
+    row.innerHTML = `<b>${escapeHtml(s.id)}</b>`;
+    row.appendChild(inp);
+    const pos = document.createElement("span"); pos.className = "muted small"; pos.textContent = `col ${s.col}, row ${s.row}`;
+    row.appendChild(pos);
+    list.appendChild(row);
+  }
+}
+function onLayoutCell(c, r, seat) {
+  const t = tool();
+  if (t === "seat") {
+    if (seat) draft.seats = draft.seats.filter((s) => s !== seat);
+    else draft.seats.push({ id: nextSeatId(), col: c, row: r, name: "" });
+  } else if (t === "board") draft.board = { col: c, row: r };
+  else if (t === "ap") draft.ap = (draft.ap && draft.ap.col === c && draft.ap.row === r) ? null : { col: c, row: r };
+  else if (t === "erase") {
+    if (seat) draft.seats = draft.seats.filter((s) => s !== seat);
+    else if (draft.ap && draft.ap.col === c && draft.ap.row === r) draft.ap = null;
+  }
+  markDirty(); renderLayoutEditor();
+}
+function onDims() {
+  const cols = Math.max(1, Math.min(60, parseInt($("lyCols").value) || draft.cols));
+  const rows = Math.max(1, Math.min(60, parseInt($("lyRows").value) || draft.rows));
+  const cell = Math.max(0.05, Math.min(20, parseFloat($("lyCell").value) || draft.cell_m));
+  const before = draft.seats.length;
+  draft.cols = cols; draft.rows = rows; draft.cell_m = cell;
+  draft.seats = draft.seats.filter((s) => s.col < cols && s.row < rows);
+  draft.board = { col: Math.min(draft.board.col, cols - 1), row: Math.min(draft.board.row, rows - 1) };
+  if (draft.ap && (draft.ap.col >= cols || draft.ap.row >= rows)) draft.ap = null;
+  if (draft.seats.length < before) toast(`${before - draft.seats.length} seat(s) outside the grid removed`);
+  markDirty(); renderLayoutEditor();
+}
+["lyCols", "lyRows", "lyCell"].forEach((id) => $(id).addEventListener("change", onDims));
+$("btnSave").onclick = async () => {
+  try {
+    layout = await api("PUT", "/api/layout", draft);
+    draft = clone(layout); markDirty(false); renderLayoutEditor(); renderLabel();
+    poll();   // the server may have changed the label (a removed seat)
+    toast(session.active ? "Layout saved (also into this session)" : "Layout saved");
+  } catch (e) { $("lyStatus").textContent = e.message; $("lyStatus").style.color = "var(--bad)"; }
+};
+$("btnRevert").onclick = () => { draft = clone(layout); markDirty(false); renderLayoutEditor(); };
+window.addEventListener("beforeunload", (e) => { if (draftDirty) { e.preventDefault(); e.returnValue = ""; } });
+let rsz; window.addEventListener("resize", () => { clearTimeout(rsz); rsz = setTimeout(() => { renderLabel(); if (!$("tabLayout").hidden) renderLayoutEditor(); }, 150); });
+
+// ---------------------------------------------------------------- boot
+(async function boot() {
+  try { layout = await api("GET", "/api/layout"); } catch (e) { layout = { version: 1, cols: 10, rows: 8, cell_m: 0.6, seats: [], board: { col: 0, row: 0 }, ap: null }; }
+  draft = clone(layout);
+  showTab(location.hash === "#layout" ? "layout" : "label");
+  renderLabel();
+  await poll();          // first state at once (also if SSE is blocked)
+  connect();
+})();
+</script>
+</body>
+</html>
