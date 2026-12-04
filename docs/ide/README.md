@@ -19,7 +19,7 @@ The original files are not in this repo. They are the `HEAD` versions in git.
 
 | | Windows | Ubuntu |
 |---|---|---|
-| ESP-IDF | v6.0.2, `C:\esp\v6.0.2\esp-idf` | v6.1 via EIM, `~/.espressif/v6.1/esp-idf` |
+| ESP-IDF | v6.0.2, `C:\esp\v6.0.2\esp-idf` | v6.1.1 via EIM, `~/.espressif/v6.1.1/esp-idf` (since 2026-12-03; v6.1 before) |
 | Build dir | `<folder>\build` | `~/esp-build/mnt/vol1/ESP32C5_CSI/<folder>` (ext4) |
 | sdkconfig | `<folder>\sdkconfig` | `~/esp-build/.../<folder>/sdkconfig`, copied once from the Windows one so the Wi-Fi credentials carry over |
 | Port | `COM13` | `detect` (the board appears as `/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00`, which links to `/dev/ttyACM0`) |
@@ -54,12 +54,14 @@ As done on 2026-10-12 (TESTING §5.2), without sudo:
 curl -fsSLO https://github.com/espressif/idf-im-ui/releases/download/v0.20.0/eim-cli-linux-x64.zip
 unzip eim-cli-linux-x64.zip && install -m755 eim ~/.local/bin/eim
 
-tools/linux_idf.sh setup v6.1     # eim install, sdkconfig copies, Antigravity user settings
+tools/linux_idf.sh setup v6.1.1   # eim install, sdkconfig copies, Antigravity user settings
 tools/linux_idf.sh doctor
 tools/linux_idf.sh build step10_recognise_count_vitals
 ```
 
 `setup` skips EIM's prerequisite check when gperf, ccache or dfu-util is missing. An ordinary build does not need them; all 10 v6.1 builds passed without them.
+
+**After changing the ESP-IDF version**, `idf.py` refuses a build folder that another version configured and suggests `idf.py fullclean`. Don't run that here: the `sdkconfig` with the Wi-Fi credentials is in the same folder. Since 2026-12-03 `tools/linux_idf.sh` clears such a folder itself and keeps the `sdkconfig` (for the root project also the step folders nested in its build folder, which `clean root` used to delete).
 
 Optional, needs sudo:
 

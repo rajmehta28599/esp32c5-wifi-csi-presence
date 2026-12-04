@@ -37,7 +37,7 @@ advantage. Where it is different is scope and architecture. See
 | ESPectre | motion only | no ("does not identify people") | no | no | no | chip (1 board + router) | yes | C5 F1 98.9 % (Lightweight) / 99.5 % (High-Accuracy) (RC: host replay of 20 paired HT20/HT-LTF recordings, report of 2026-10-07; it was 97.2 % / 99.9 % on 2026-09-25) |
 | Espressif `esp_wifi_sensing` / esp-radar | presence | no | no | no | no | chip; core algorithm is a prebuilt binary | yes | none published |
 | PeterkoCZ91 esphome-wifi-csi | presence | no | no | rate (DFT) | no | chip; its ML model runs on a host | 2.4 GHz only | F1 0.833 occupied vs empty, 3 RX nodes + host (RC) |
-| RuView | claims | no | 0/1 | claims | claims | host models (claims on-device S3) | **not supported** | count 62.3 % (1 session); vitals unmeasured by its own ADR-293 |
+| RuView | claims | no | 0/1 | claims | claims | host models (claims on-device S3) | **experimental since 2026-10-28** (2.4 GHz, 53 subcarriers, accuracy "unqualified" by RuView; §8); not supported before | count 62.3 % (1 session); vitals unmeasured by its own ADR-293 |
 | Commercial Wi-Fi (Xfinity, Plume, Origin, nami) | motion | no | no | no | no | ISP gateway/mesh, cloud or router | n/a | none published |
 | mmWave radar (HLK-LD2410C/LD2450, Aqara FP2, Seeed MR60BHA2) | yes, including still people | no | tracks ≤3–5 | MR60BHA2, FP2 | MR60BHA2, FP2 | on module | n/a | mostly none; FP2 falls ">98 %" (VC) |
 | Research papers (Gaiba, Wi-CaL, Pulse-Fi, …) | – | yes | yes | yes | yes | PC or laptop | none on C5 | see tables 2A–2C |
@@ -349,3 +349,84 @@ superseded by its authors; ESPectre 3.0.0 is dual-licensed and its holdout is
 "a regression set, not a sealed test". The sweep found no single-node source
 with a real-world accuracy for heart rate, counting or activity classes, so
 the one-line verdict above stands.
+
+---
+
+## 8. Survey of 2026-12-02: what exists, what it claims, and what hardware it needs
+
+A research pass on 2026-12-02 (GitHub API and READMEs, read-only; the user
+asked for a table of "what they claim, with only ESP32-C5 or with some
+attachments"). **Every number below is the project's own claim (RC)**; none
+is peer-reviewed or measured by a third party, and none was re-run here.
+Videos the user sent on 2026-12-01 were not watched (titles and descriptions
+only); the one by Sgpcard links the repo `sgpcard/wifi-csi`.
+
+**Hardware column:** "C5 alone" = one ESP32-C5 plus an ordinary router, with
+detection on the chip. Anything else is spelled out.
+
+| Project (stars, last push, licence) | Claims (RC) | Evidence behind the numbers | C5? | Hardware needed | Host for detection? |
+|---|---|---|---|---|---|
+| **This project, Step 08 / 11** | presence (motion + static branch) | one assumed-empty night: present in 1.2 % / 10.5 % of lines on two boards (TESTING §5.1 2026-12-01); **no labelled session, no accuracy** | yes (built for it) | **C5 alone** (+ router); Step 11 streams to a PC only for recording | no |
+| ESPectre (9,921, 11-30, GPL-3.0 or commercial) | motion only (its README: does not count or prove a room empty); C5 F1 98.9 % / 99.5 % | host replay; **the F1 is motion vs a person sitting still, not vs an empty room** (its negative class is the `static_presence` recording); the C5 "normal" column comes from 2 recording pairs (180 s still + 90 s motion each; 2 more low-RSSI pairs give F1 96.4 %) out of 10 motion + 10 static + 2 empty C5 files; the hold-out "was inspected during development"; 2.4 GHz HT20, 64 subcarriers; it rejects HE20 (`docs/CSI.md`), so none of its numbers transfer to this project's HE-SU CSI | yes, 2.4 GHz HT20 only | **C5 alone** (+ 802.11n router) | no |
+| Espressif esp_wifi_sensing / esp-csi (1,774) | motion, presence | none published | yes | C5 alone, or a TX + RX pair | no (prebuilt binary core) |
+| PeterkoCZ91 esphome-wifi-csi (16, 09-23, GPL-3.0) | presence, motion, breathing; F1 0.833 | author cross-validation, size not stated | listed, not marked tested | C5 + router for presence; the F1 needs **3 RX + 1 TX nodes** | F1 model on a host (MQTT) |
+| RuView (105,818, 12-02, MIT) | presence, vitals, pose, count | author; "100 % presence" retracted earlier; on-device pose PCK@20 3.0 % | **experimental since 10-28**: 2.4 GHz, 53 subcarriers, 12.6-29.4 packets/s, "unqualified" | 1 node works; **several nodes + host** recommended | models on a host |
+| shadowcast (2, 11-17, Apache-2.0) | per-link motion, heatmap; walking 100 % MOTION, empty 94 % EMPTY | author, one link, ~2 m | C5 as receivers | **4 C5** (2 ESP-NOW TX at 40 Hz, 2 RX) + Raspberry Pi gateway | yes (Python) |
+| Tab5-Monster-C5-CSI-Human-Sensing (31, 11-13, GPL-3.0) | motion score, breathing; 87 % of walking time read MOTION | author bench, one house, 35-min soak; HR "not verified" | yes (sniffs, never joins Wi-Fi) | C5 radio + **M5Stack Tab5** display; busy 5 GHz mesh | no |
+| esp32-csi-vitals (tom-doerr, 2, 08-02) | breathing "validated against a watch"; HR does not work | author, runs not stated | yes | C5 + router; ~566 Hz only when a **host floods it** (~10 Hz alone) | analysis on a host |
+| esp32-c5-moving-sensing (howard1688, 1, 11-09, Apache-2.0) | active vs still only | none | yes, 5 GHz HE20 SU ESP-NOW | **2 C5** + PC hotspot | yes |
+| ruview-xiao (11, 11-21, MIT) | RuView vitals on XIAO | boot / port only | "working" | XIAO + OLED, UDP to a PC | partly |
+| esp32c5-csi-examples (Scwan, 1, 10-06, Apache-2.0) | examples, a variance motion detector | build CI only | yes | C5 + AP, or 2 C5 | no |
+| CSIght (184, 07-12, MIT) | "see through walls", motion, HR (experimental) | none | claimed "full" | ESP32 + **Flipper Zero**; 2 nodes for HR | Flipper |
+| sgpcard/wifi-csi (6, created 10-15; README says MIT) | presence, motion, breathing, 5 activities, distance; (x, y) with 3+ cards | none | no (S3 card) | 1 card; **3+ cards** for position | **yes: the PC does all DSP and AI** |
+| esp32s3-wifi-csi-sensing (9, 05-29, MIT) | 5 activities, "90 %" | 488 windows, split not stated | no (S3) | S3 + AP + PC | yes |
+| wifi-sensing-esp32c6 (1, 05-23) | still / typing / waving 97.5 % | one session, 3 x 120 s, time-blocked CV; retrained before each demo | no (C6) | **2 C6** (ESP-NOW 100 Hz) + laptop | yes |
+| WiFi-CSI-Indoor-Localization-System (3, 10-24, MIT) | presence, (x, y) | not stated | no (S3) | S3 + **phone hotspot** + PC | yes |
+| wifi-room-radar (2, 06-18, MIT) | presence, tracking 0.59 m, breathing, HR, falls | **simulator only** | no | 1 link to arrays / Nexmon | yes |
+| Wifi-Sensing-4.2 (2, 04-10) | presence, multi-person, falls, breathing | none | no (C6) | C6 + **HLK-LD2410C radar** (the radar gives presence) | browser |
+| WIWAVE-MOTION (8, 10-04) | signal change only (its README: does not detect, count or locate people) | none | not stated | Windows laptop; ESP32 optional | yes |
+| esp32-detect (IOt-japonais, 3, 08-05) | motion experiment | video only | no | **2 ESP32** (send/receive) + PC | yes |
+| hexhad/esp32-wifi-sensing (0, 10-31) | movement | none | no | ESP32 + router + PC browser | yes |
+
+**In one line:** only ESPectre and this project detect on **one C5 with an
+ordinary router and no host**; ESPectre is motion-only by its own account and
+its C5 figures are a host replay of 22 recordings. Every project that claims
+counting, position, pose or vital signs needs **extra boards, a radar, a PC or
+a phone**, and none of those claims has third-party evidence.
+
+**New since 2026-10:** RuView added experimental C5 support (2026-10-28; it
+supersedes the "not supported, dd02efe" of §1 and D-148, whose rejection
+reasons still stand: 53 subcarriers, below its own packet-rate target,
+accuracy unqualified). ESPectre 3.1-3.2.2 (Matter, Arduino) with unchanged
+C5 figures. New C5 projects: shadowcast, Tab5-Monster, howard1688, Scwan,
+ruview-xiao.
+
+**Techniques noted for this project** (adopted only after a log-only test,
+D-180's pattern): RuView's HE-LTF validity gate (`rx_ctrl.rx_channel_estimate_info_vld`;
+on a C6 with an 11ax AP 77-90 % of HE-SU frames had it 0, with 51.6 % vs
+3.2 % frame-to-frame shape change; the field exists on the C5 in ESP-IDF
+v6.1, `esp_wifi_he_types.h:224`; ESPectre also drops frames with `rx_state`
+or `rxend_state` != 0. **On this project's board 2, 2026-12-02, 5 min,
+occupied office: estimate invalid 0 of 5,949 frames; `rx_state` and
+`rxend_state` both != 0 on 103 (1.7 %)**, D-181); receiver-gain locking
+(`esp_csi_gain_ctrl`, shadowcast: walking detection 80 % to 100 %; that
+component has no v6.1 libraries, TESTING G21); the Hampel filter (ESPectre,
+sgpcard, hexhad; REFERENCES §2.6); a "k of the last n readings" vote
+(hexhad: 6 of 10); never reporting EMPTY on silence (shadowcast; this
+project's `no_csi` state already does that).
+
+Sources: `https://github.com/<owner>/<repo>` for every row (README and
+`/readme` API), plus ESPectre `docs/performance/README.md` and
+`docs/ALGORITHMS.md`, RuView `firmware/esp32-csi-node/README.md`,
+`docs/validation/2026-10-28-esp32-c5-candidate.md`, issue #2388 and commit
+d9f6a1f, shadowcast `firmware/csi_recv/main/app_main.c`, and the Espressif
+component registry entry for `esp_wifi_sensing`. Accessed 2026-12-02.
+
+Added 2026-12-02 (articles the user sent): the RuView blog's *WiFi Motion
+Detection: ESP32 CSI Setup, Sensors, and Limits* (https://ruview.blog/wifi-motion-detection/;
+no parameters or accuracy figures; its validation checklist became TESTING
+§4 Phase 1b) and a Hackster project by limengdu0117,
+https://www.hackster.io/limengdu0117/esp-csi-diy-wifi-human-presence-detection-f80508
+(the site refused automated access; per the search snippet only, its author
+concludes ESP-CSI is "not yet a replacement for radar").
+

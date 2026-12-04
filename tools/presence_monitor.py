@@ -136,6 +136,10 @@ CSV_FIELDS = [
     "vitals_of",
     "activity", "activity_s", "episode_s",
     "agc", "fft", "gain_chg",
+    # Step 11 (D-178 "fw"; D-180 "m_max", "sh" and D-181 packet diagnostics
+    # with CSI_MOTION_SHADOW)
+    "fw", "m_max", "sh", "np", "n_rx", "n_end", "n_inv", "mr_max", "pk_q", "pk_bb",
+    "pk_rate", "pk_len",
 ]
 
 # Presence of any of these marks a Step 10 record (switches the text view

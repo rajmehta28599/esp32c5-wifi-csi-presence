@@ -58,6 +58,7 @@ about what "recognise the human" means with one antenna:
   on Windows v6.0.2, so build them before you rely on them. On Ubuntu v6.1
   Steps 03–07 and 10 were rebuilt on 2026-11-19 with 0 warnings (the
   2026-11-19 bullet below).
+* **2026-11-24 to 2026-12-01.** Three "calibrate at the next power-up" attempts calibrated in an occupied office or could not be checked. Then Step 11 got an on-board **flash log** and a **5 h delayed calibration** (DECISIONS D-179; the chips have 8 MB flash): on 2026-12-01 both boards calibrated after midnight (00:47 and 02:14) and logged the whole night. In 00:00-08:00, a window the user believes was empty, board 2 reported present in 1.2 % of its detect lines and board 1 in 10.5 % (short motion blips; one night, calibrated the same night: **not an accuracy**). Board 1 browned out 12 times in 20:23-21:15 (cause not established). Since 2026-12-01 both boards log shadow debounce decisions (D-180), and `tools/count_lab/presence_dashboard.py` shows the boards live and overnight. TESTING §5.1 rows 2026-11-24 to 2026-12-01; §5.2 row 2026-11-30 / 2026-12-01.
 * **Compile-verified, Step 10** (2026-09-24). Clean build (`build/` and
   `sdkconfig` deleted, `set-target esp32c5`, `build`): **0 warnings,
   0 errors**. After a later round of review fixes the same day, an
@@ -2364,12 +2365,44 @@ random split. Read that README's *Security* section first: the page has no
 password, and anyone on the network can take the board's stream over with
 one HELLO.
 
-> ⚠️ **Where this stands (2026-11-20).** Built with 0 warnings in 5 switch
-> combinations, and the count-lab tests pass (44 on 2026-11-19, 39 on
-> 2026-11-18), on Ubuntu only.
-> Rehearsed end to end against `tools/count_lab/fake_board.py`, which
-> generates synthetic CSI. **Never flashed, never run on a C5, and no count
-> accuracy measured** (docs/TESTING.md §5.2).
+### Nights without a lab PC: the flash log (optional)
+
+The office this was tested in is empty only at night, and the laptop goes
+home. Step 11 can keep the night itself (DECISIONS D-179, D-180):
+
+| Option (menu *Flash log* / *Detection tuning*) | Default | What it does |
+|---|---|---|
+| `CSI_FLASH_LOG` | n | rolling log in a `csilog` partition: every JSON line (compact), one raw frame per `CSI_FLASH_LOG_CSI_PERIOD_MS`, a record per boot, SNTP time per 4 KB sector. Needs `partitions_log8m.csv` and an 8 MB flash size |
+| `CSI_FLASH_LOG_CSI_PERIOD_MS` | 10000 | one raw frame every N ms (30000 gave about 22 h of log on 2026-12-01) |
+| `CSI_FLASH_LOG_MAX_SECTORS` | 0 | use only N sectors, to test the ring wrapping |
+| `CSI_FLASH_LOG_SNTP_SERVER` | `time.google.com` | wall-clock time for the log; empty = none |
+| `CSI_FLASH_LOG_DL_KEY` | empty | a key of 16 or more random characters opens a read-only download of the log over Wi-Fi (tcp/5012, `CSI_FLASH_LOG_DL_PORT`), so the board can stay in its place; empty = closed. Set it in menuconfig, never in `sdkconfig.defaults` |
+| `CSI_CAL_LEAVE_ROOM_S` | 10 | now up to 43200 s: 18000 = calibrate 5 h after power-up (and after a button press) |
+| `CSI_MOTION_SHADOW` | n | log only: adds `"m_max"` and `"sh"` to the detect line (`null` when off): the presence the detector would report if motion needed N = 1, 2, 3, 5, 8 packets in a row; bit 0 equals `present` |
+
+Read and convert a board's log (the port opens a reset; check `fuser` first):
+
+```bash
+esptool --port /dev/ttyACM0 -b 460800 --after hard-reset read-flash 0x210000 0x5F0000 csilog.bin
+python3 tools/count_lab/flog_export.py csilog.bin OUT_DIR --empty-window 00:00-08:00
+python3 tools/count_lab/presence_dashboard.py --board "board 1=http://127.0.0.1:8811" --night "board 1=OUT_DIR" --empty-window 00:00-08:00
+```
+
+With a download key in the firmware and the same key in
+`~/.config/esp32c5_csi/flog.key` (mode 600), the first line becomes
+`python3 tools/count_lab/flog_fetch.py --board-mac <MAC> csilog.bin`, with no
+cable and no reset. The transfer is not encrypted (DECISIONS D-182).
+
+`--empty-window` labels a window **you assume** was empty; the result is a
+share of "present" lines in that window, not an accuracy.
+
+> ⚠️ **Where this stands (2026-12-01).** Run on two boards on an office AP
+> since 2026-11-20 (TESTING §5.1). Five switch combinations build with
+> 0 warnings, count-lab tests 70 OK. On 2026-12-01 both boards calibrated
+> after midnight and logged the night; in a window the user believes was
+> empty they reported present in 1.2 % and 10.5 % of their lines (one night,
+> calibrated the same night). **No labelled session yet, so no presence or
+> count accuracy has been measured.**
 
 ---
 

@@ -36,6 +36,5 @@
   "idf.openOcdConfigs": [
     "board/esp32c5-builtin.cfg"
   ],
-  "idf.flashType": "UART",
-  "idf.currentSetup": "/home/rajmehta/.espressif/v6.1/esp-idf"
+  "idf.flashType": "UART"
 }

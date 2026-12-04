@@ -61,6 +61,11 @@
 #define CS11_FLAG_FROM_AP   0x01   /* src MAC == the upstream AP BSSID       */
 #define CS11_FLAG_FED       0x02   /* queued to the detector (not "used")    */
 #define CS11_FLAG_CLIENT    0x04   /* src MAC = a client of our extender AP  */
+#define CS11_FLAG_RX_SUSPECT 0x08  /* (2026-12-02, D-181) rx_ctrl says the frame
+                                      or its channel estimate is bad: rx_state
+                                      != 0, rxend_state != 0 or
+                                      rx_channel_estimate_info_vld == 0 (C5
+                                      MAC v3 fields; logged, never acted on) */
 
 /* CSI_LLTF_ONLY only (it sets dump_ack_en = 1 and captures legacy frames;
  * the default HT/HE-LTF config captures neither). rx_ctrl.sig_len is the

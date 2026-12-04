@@ -45,6 +45,16 @@ SECURITY
     stream over with one HELLO (latest HELLO wins): two lab servers aimed at
     one board take turns. Run the lab on a network you trust.
 
+FINDING THE BOARD BY MAC (--board-mac, 2026-12-02)
+    Office DHCP moved both boards overnight (TESTING §5.1 row 2026-12-02).
+    With --board-mac the server looks the MAC up in the kernel's neighbour
+    table (`ip neigh`) at start and whenever the board has sent nothing for
+    RESOLVE_AFTER_S. Only if the MAC is not there does it send ONE broadcast
+    CS11HELLO per interface, so the board answers and becomes known. A
+    broadcast HELLO makes every board on the network stream here for up to
+    10 s (latest HELLO wins), so it is used for discovery only. --board, if
+    also given, is the first guess.
+
 HTTP API (JSON)
     GET  /                    lab.html
     GET  /api/state           live stats + current label + session (+ the
@@ -63,7 +73,8 @@ HTTP API (JSON)
                               "set" (or "stop" when that was unlabelled),
                               note "undo"; history is never deleted
 
-Python 3, stdlib + numpy. Not run against a real board yet.
+Python 3, stdlib + numpy. Run against two real C5 boards since 2026-11-20
+(TESTING §5.1).
 """
 
 from __future__ import annotations
@@ -90,6 +101,62 @@ import csi_record as cr  # noqa: E402
 import range_map  # noqa: E402  (window_dist for the live "dist")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+RESOLVE_AFTER_S = 20.0   # --board-mac: re-look-up after this long without data
+
+
+def normalise_mac(mac):
+    if not mac:
+        return None
+    m = mac.strip().lower().replace("-", ":")
+    parts = m.split(":")
+    if len(parts) != 6 or not all(len(x) == 2 and all(c in "0123456789abcdef" for c in x)
+                                  for x in parts):
+        raise ValueError("bad MAC %r" % mac)
+    return m
+
+
+def ip_neigh_text():
+    import subprocess
+    try:
+        return subprocess.run(["ip", "neigh", "show"], capture_output=True, text=True,
+                              timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def neigh_lookup(mac, text):
+    """IPv4 of `mac` in `ip neigh show` output, skipping FAILED/INCOMPLETE."""
+    if not mac:
+        return None
+    best = None
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 5 or "lladdr" not in f or ":" in f[0]:
+            continue
+        lladdr = f[f.index("lladdr") + 1].lower()
+        if lladdr != mac or f[-1] in ("FAILED", "INCOMPLETE"):
+            continue
+        if best is None or f[-1] == "REACHABLE":
+            best = f[0]
+    return best
+
+
+def local_broadcasts():
+    """Broadcast addresses of the up IPv4 interfaces except loopback."""
+    import subprocess
+    out = []
+    try:
+        txt = subprocess.run(["ip", "-4", "-o", "addr", "show", "up"], capture_output=True,
+                             text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in txt.splitlines():
+        f = line.split()
+        if len(f) > 1 and f[1] == "lo":
+            continue
+        if "brd" in f:
+            out.append(f[f.index("brd") + 1])
+    return out
 HELLO_PERIOD_S = 2.0
 LEASE_S = 10.0
 RATE_WINDOW_S = 5.0
@@ -127,15 +194,22 @@ class Lab:
     """All shared state. One lock (self.lock) guards everything below,
     including the csi.bin and labels.jsonl file handles."""
 
-    def __init__(self, a):
+    def __init__(self, a, neigh=None, broadcasts=None):
         self.a = a
+        self.board_mac = normalise_mac(getattr(a, "board_mac", None))
+        self._neigh = neigh or ip_neigh_text          # injectable for tests
+        self._broadcasts = broadcasts or local_broadcasts
+        self.resolved_at = 0.0
+        self.board_moves = 0
+        self.bcast_sent = 0
         self.root = os.path.abspath(os.path.expanduser(a.root))
         os.makedirs(self.root, exist_ok=True)
         self.lock = threading.Lock()
         self.cond = threading.Condition()
         self.stop_ev = threading.Event()
-        self.board_ip = socket.gethostbyname(a.board)
+        self.board_ip = socket.gethostbyname(a.board) if a.board else None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.sock.bind(("0.0.0.0", a.udp_port))
         self.sock.settimeout(0.25)
         self.started = time.time()
@@ -163,7 +237,10 @@ class Lab:
         self.js_t = 0.0
         self.hello_sent = 0
         self.hello_err = None
-        self.amp_acc = {"det": [None, 0, 0], "all": [None, 0, 0]}
+        # per kind, per csi_len: [sum, n]. One row never mixes frame sizes
+        # (2026-12-01: 490 B and 212 B frames both bin to 64 values, so a
+        # length check on the binned vector let them average together).
+        self.amp_acc = {"det": {}, "all": {}}
         self.last_amp = None
         # (host time, csi_len, full amplitude) of the AP's frames in the
         # last DIST_WIN_S, for the live "dist" (one frame size only: the
@@ -216,13 +293,52 @@ class Lab:
         return lay
 
     # ---------------------------------------------------------- UDP
+    def resolve_board(self, now=None, wait_s=1.5):
+        """--board-mac: the board's current IP from the neighbour table;
+        one broadcast HELLO per interface only when the MAC is not in it."""
+        now = time.time() if now is None else now
+        self.resolved_at = now
+        ip = neigh_lookup(self.board_mac, self._neigh())
+        if ip is None:
+            for b in self._broadcasts():
+                try:
+                    self.sock.sendto(b"CS11HELLO" + json.dumps({"session": ""}).encode(),
+                                     (b, self.a.board_port))
+                    self.bcast_sent += 1
+                except OSError:
+                    pass
+            if wait_s:
+                self.stop_ev.wait(wait_s)
+            ip = neigh_lookup(self.board_mac, self._neigh())
+        if ip is not None and ip != self.board_ip:
+            with self.lock:
+                old, self.board_ip = self.board_ip, ip
+                self.board_moves += old is not None
+            print(f"count lab: board {self.board_mac} is at {ip}"
+                  + (f" (was {old})" if old else ""), flush=True)
+        return ip
+
+    def _needs_resolve_locked(self, now):
+        if not self.board_mac or now - self.resolved_at < RESOLVE_AFTER_S:
+            return False
+        return (self.board_ip is None or not self.last_pkt
+                or now - self.last_pkt > RESOLVE_AFTER_S)
+
     def hello_loop(self):
         while not self.stop_ev.is_set():
             with self.lock:
+                need = self._needs_resolve_locked(time.time())
+            if need:
+                self.resolve_board()
+            with self.lock:
                 name = self.session["name"] if self.session else ""
+                target = self.board_ip
+            if target is None:
+                self.stop_ev.wait(HELLO_PERIOD_S)
+                continue
             msg = b"CS11HELLO" + json.dumps({"session": name}).encode()
             try:
-                self.sock.sendto(msg, (self.board_ip, self.a.board_port))
+                self.sock.sendto(msg, (target, self.a.board_port))
                 with self.lock:
                     self.hello_sent += 1
                     self.hello_err = None
@@ -303,14 +419,12 @@ class Lab:
         if amp is not None and len(amp):
             keys = ("det", "all") if hdr["fed_detector"] else ("all",)
             for k in keys:
-                acc = self.amp_acc[k]
-                if acc[0] is None or len(acc[0]) != len(amp):
-                    acc[0] = amp.astype(np.float64)
-                    acc[1] = 1
+                acc = self.amp_acc[k].get(hdr["csi_len"])
+                if acc is None or len(acc[0]) != len(amp):
+                    self.amp_acc[k][hdr["csi_len"]] = [amp.astype(np.float64), 1]
                 else:
                     acc[0] += amp
                     acc[1] += 1
-                acc[2] = hdr["csi_len"]
 
     def _dist_add_locked(self, now, csi_len, full):
         b = self.dist_buf
@@ -399,7 +513,7 @@ class Lab:
 
     def _write_meta_locked(self, stopped=None):
         s = self.session
-        meta = {"version": 1, "board_ip": self.board_ip,
+        meta = {"version": 1, "board_ip": self.board_ip, "board_mac": self.board_mac,
                 "started": s["started"], "host": socket.gethostname(),
                 "notes": s["notes"], "firmware": s.get("firmware"),
                 "layout_file": "layout.json"}
@@ -610,6 +724,7 @@ class Lab:
             snap = {
                 "now": now,
                 "board": f"{self.board_ip}:{self.a.board_port}",
+                "board_mac": self.board_mac, "board_moves": self.board_moves,
                 "hello_sent": self.hello_sent, "hello_err": self.hello_err,
                 "rate": round(self._rate(self.times, now), 1),
                 "cs11": self.n_cs11, "js11": self.n_js11,
@@ -633,16 +748,14 @@ class Lab:
                 "dist": dist, "dist_len": dist_len, "dist_n": dist_n,
             }
             if take_amp:
-                acc = self.amp_acc["det"]
-                if not acc[1]:
-                    acc = self.amp_acc["all"]
-                if acc[1]:
-                    v = acc[0] / acc[1]
-                    snap["amp"] = [round(float(x), 1) for x in v]
-                    snap["amp_n"] = acc[1]
-                    snap["amp_len"] = acc[2]
+                by_len = self.amp_acc["det"] or self.amp_acc["all"]
+                if by_len:
+                    ln, (tot, n) = max(by_len.items(), key=lambda kv: kv[1][1])
+                    snap["amp"] = [round(float(x), 1) for x in tot / n]
+                    snap["amp_n"] = n
+                    snap["amp_len"] = ln
                 for k in self.amp_acc:
-                    self.amp_acc[k] = [None, 0, 0]
+                    self.amp_acc[k] = {}
                 if "amp" in snap:
                     self.last_amp = (snap["amp"], snap["amp_n"],
                                      snap["amp_len"], now)
@@ -857,7 +970,10 @@ def _lan_ips():
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Count lab: record the C5's CSI stream and label it.")
-    ap.add_argument("--board", required=True, help="board IP or host name")
+    ap.add_argument("--board", default=None, help="board IP or host name")
+    ap.add_argument("--board-mac", default=None,
+                    help="find the board by MAC (aa:bb:cc:dd:ee:ff) in the neighbour "
+                         "table; follows it when DHCP moves it")
     ap.add_argument("--board-port", type=int, default=5011)
     ap.add_argument("--http-port", type=int, default=8811)
     ap.add_argument("--bind", default="127.0.0.1",
@@ -867,6 +983,8 @@ def main(argv=None):
     ap.add_argument("--udp-port", type=int, default=0)
     ap.add_argument("--root", default="~/ESP32C5_CSI_logs/count_lab")
     a = ap.parse_args(argv)
+    if not a.board and not a.board_mac:
+        ap.error("give --board IP, --board-mac MAC, or both")
 
     lab = Lab(a)
     Handler.lab = lab

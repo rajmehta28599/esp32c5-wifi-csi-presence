@@ -36,7 +36,7 @@ static const char *TAG = "stream";
 
 #define CS11_TASK_STACK     4096
 #define CS11_TASK_PRIO      3          /* below the detector (4)            */
-#define CS11_JSON_MAX       256
+#define CS11_JSON_MAX       512        /* = main.c json_emit's line buffer */
 
 typedef struct {
     cs11_hdr_t h;
@@ -226,7 +226,7 @@ static void sender_task(void *arg)
     int64_t  last_hello = 0, next_js = 0;
     uint32_t seq = 0;
     uint8_t  rx[256];
-    char     js[4 + CS11_JSON_MAX];
+    static char js[4 + CS11_JSON_MAX];   /* static: off the 4 KB task stack */
 
     while (1) {
         /* ---- one CSI datagram (waits at most 20 ms) ---- */

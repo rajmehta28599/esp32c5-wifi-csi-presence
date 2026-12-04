@@ -43,6 +43,10 @@ import fake_board  # noqa: E402
 import lab_server  # noqa: E402
 import range_map  # noqa: E402
 import range_dashboard  # noqa: E402
+import flog_export  # noqa: E402
+import flog_fetch  # noqa: E402
+import presence_dashboard  # noqa: E402
+import shadow_report  # noqa: E402
 
 HDR = struct.Struct("<4sBBHIQbbBB6sBB")
 AP_MAC = bytes.fromhex("aabbccddeeff")
@@ -707,6 +711,60 @@ class TestLabServer(TmpDirCase):
         self.assertIsNone(self.lab.live_dist(t0 + 5)[0])   # too few frames
         snap = self.lab.make_snapshot()
         self.assertIn("dist", snap)
+
+    def test_board_found_by_mac_and_followed(self):
+        NEIGH1 = ("192.168.103.36 dev wlo1 lladdr d0:cf:13:e0:02:3c STALE\n"
+                  "192.168.103.99 dev wlo1  FAILED\n"
+                  "fe80::1 dev wlo1 lladdr d0:cf:13:e0:02:3c router REACHABLE\n")
+        self.assertEqual(lab_server.neigh_lookup("d0:cf:13:e0:02:3c", NEIGH1), "192.168.103.36")
+        self.assertIsNone(lab_server.neigh_lookup("d0:cf:13:e0:02:84", NEIGH1))
+        self.assertEqual(lab_server.normalise_mac("D0-CF-13-E0-02-3C"), "d0:cf:13:e0:02:3c")
+        with self.assertRaises(ValueError):
+            lab_server.normalise_mac("d0:cf:13")
+        tables = ["", "192.168.103.28 dev wlo1 lladdr d0:cf:13:e0:02:3c REACHABLE\n"]
+        sent = []
+        a = argparse.Namespace(board=None, board_mac="D0:CF:13:E0:02:3C", board_port=9,
+                               udp_port=0, root=os.path.join(self.tmp, "m"), http_port=0,
+                               bind="127.0.0.1")
+        lab = lab_server.Lab(a, neigh=lambda: tables[0] if len(sent) == 0 else tables[1],
+                             broadcasts=lambda: sent.append(1) or ["127.0.0.1"])
+        try:
+            self.assertIsNone(lab.board_ip)
+            self.assertTrue(lab._needs_resolve_locked(1000.0))
+            self.assertEqual(lab.resolve_board(now=1000.0, wait_s=0), "192.168.103.28")
+            self.assertEqual((lab.board_ip, lab.bcast_sent, lab.board_moves), ("192.168.103.28", 1, 0))
+            # data flowing: no re-resolve; silent for 20 s: re-resolve
+            lab.last_pkt = 1010.0
+            self.assertFalse(lab._needs_resolve_locked(1025.0))
+            self.assertTrue(lab._needs_resolve_locked(1031.0))
+            # DHCP moved it: found in the table, no broadcast this time
+            tables[1] = "192.168.101.120 dev wlo1 lladdr d0:cf:13:e0:02:3c DELAY\n"
+            self.assertEqual(lab.resolve_board(now=1031.0, wait_s=0), "192.168.101.120")
+            self.assertEqual((lab.bcast_sent, lab.board_moves), (1, 1))
+            snap = lab.make_snapshot()
+            self.assertEqual((snap["board_mac"], snap["board_moves"]), ("d0:cf:13:e0:02:3c", 1))
+        finally:
+            try:
+                lab.shutdown()
+            finally:
+                lab.sock.close()
+
+    def test_amp_row_never_mixes_frame_sizes(self):
+        # 2026-12-01: 490 B and 212 B frames both bin to 64 values, and a
+        # length check on the binned vector let them average together.
+        def hdr(seq, csi_len):
+            h, _ = csi_record.parse_cs11(cs11(0x03, seq, 1000 * seq, -40, bytes(csi_len)))
+            return h
+        with self.lab.lock:
+            for i in range(10):
+                self.lab._cs11_locked(1000.0 + i * 0.02, hdr(i, 128), np.full(64, 10.0))
+            for i in range(3):
+                self.lab._cs11_locked(1000.3 + i * 0.02, hdr(20 + i, 40), np.full(64, 100.0))
+        snap = self.lab.make_snapshot(take_amp=True)
+        self.assertEqual((snap["amp_len"], snap["amp_n"]), (128, 10))
+        self.assertEqual(set(snap["amp"]), {10.0})
+        # the accumulators restart after a row
+        self.assertNotIn("amp_n", self.lab.make_snapshot(take_amp=True))
 
     def test_undo_after_unsure_restores_last_label(self):
         self.lab.start_session("t")
@@ -1457,6 +1515,690 @@ class TestRangeDashboard(TmpDirCase):
             st, _ = req("POST", "/api/place", json.dumps({"what": "ap", "col": 99, "row": 1}),
                         {"Content-Type": "application/json"})
             self.assertEqual(st, 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+# --- flash log (Step 11 CONFIG_CSI_FLASH_LOG) -------------------------------
+
+def flog_rec(typ, payload):
+    n = 1 + len(payload)
+    return bytes([n & 0xFF, n >> 8, typ]) + payload
+
+
+def flog_detect(t_ms, present, motion, dev, level=10, rssi=-45, nsub=229, rate=39.7):
+    return flog_rec(1, struct.pack("<IBhbHfff", t_ms, present, level, rssi, nsub,
+                                   motion, dev, rate))
+
+
+def flog_state(t_ms, name, rem):
+    return flog_rec(2, struct.pack("<IiB", t_ms, rem, len(name)) + name.encode())
+
+
+def flog_sector(seq, boot, t_us, unix_us, recs, fw="3caf978-dirty 5e8171c9", lost=0):
+    import zlib
+    data = b"".join(recs)
+    hdr = struct.pack("<4sBBHIIQqII24s", b"CL11", 1, 64, len(data), seq, boot, t_us,
+                      unix_us, zlib.crc32(data), lost, fw.encode()[:23])
+    sec = hdr + data
+    return sec + b"\xff" * (4096 - len(sec))
+
+
+class TestFlogExport(TmpDirCase):
+    T0 = 1796050000.0          # unix s of boot A's t_us 0
+
+    def _dump(self, sectors, name="dump.bin"):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb") as f:
+            f.write(b"".join(sectors))
+        return p
+
+    def _export(self, dump, *extra):
+        out = os.path.join(self.tmp, "out%d" % len(os.listdir(self.tmp)))
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            flog_export.main([dump, out] + list(extra))
+        return out, err.getvalue()
+
+    def _ring(self):
+        A, B = 0xAAAA0001, 0xBBBB0002
+        ua = int(self.T0 * 1e6)
+        ub = int((self.T0 + 5000) * 1e6)            # boot B 5000 s later
+        cs = cs11(0x03, 7, 2_000_000, -44, bytes(range(20)))
+        s3 = flog_sector(3, A, 1_000_000, ua + 1_000_000,
+                         [flog_rec(4, struct.pack("<I", 1)), flog_state(1000, "leave-room", 99),
+                          flog_rec(3, cs)])
+        s4 = flog_sector(4, A, 3_000_000, ua + 3_000_000,
+                         [flog_detect(3000, 1, 6.25, 12.5), flog_state(3500, "no_csi", -1)])
+        s5 = flog_sector(5, B, 1_000_000, ub + 1_000_000,
+                         [flog_rec(4, struct.pack("<I", 9)), flog_detect(2000, 0, -0.5, 0.25)])
+        s6 = flog_sector(6, B, 4_000_000, ub + 4_000_000, [flog_detect(4000, 0, -0.5, 0.75)])
+        # wrapped ring: index order 5, 6, 3, 4
+        return self._dump([s5, s6, s3, s4]), cs
+
+    def test_wrap_and_multi_boot_order_and_formats(self):
+        dump, cs = self._ring()
+        out, _ = self._export(dump)
+        recs = list(csi_record.iter_records(out))
+        ts = [t for t, *_ in recs]
+        self.assertEqual(ts, sorted(ts))
+        self.assertAlmostEqual(ts[0], self.T0 + 1.0, places=3)      # leave-room line
+        js = [p for _, k, _, p in recs if k == "JS11"]
+        self.assertEqual(js[0], {"t_ms": 1000, "state": "leave-room", "present": 0,
+                                 "remaining_s": 99})
+        self.assertEqual(js[1]["motion_sd"], 6.25)
+        self.assertEqual(js[1]["fw"], "3caf978-dirty 5e8171c9")
+        self.assertEqual(js[2], {"t_ms": 3500, "state": "no_csi", "present": 0})
+        self.assertEqual([p["t_ms"] for p in js[3:]], [2000, 4000])  # boot B after A
+        raw = [p for _, k, _, p in recs if k == "CS11"]
+        self.assertEqual(raw, [bytes(range(20))])
+        meta = csi_record.load_meta(out)
+        self.assertEqual([b["reset"] for b in meta["source"]["boots"]], ["POWERON", "BROWNOUT"])
+        self.assertEqual(meta["source"]["seq_gaps"], 0)
+        # the JSON text is the firmware's printf format
+        with open(os.path.join(out, "csi.bin"), "rb") as f:
+            self.assertIn(b'"motion_sd":6.25,"dev_sd":12.50,"level":10,"rssi":-45,'
+                          b'"rate_hz":39.7,"nsub":229,', f.read())
+
+    def test_old_and_shadow_records_in_one_ring(self):
+        u = int(self.T0 * 1e6)
+        d2 = flog_rec(5, struct.pack("<IBhbHfff", 2000, 1, 120, -44, 240, 6.5, 0.25, 40.6)
+                      + struct.pack("<fB", 9.75, 0b00011))
+        s1 = flog_sector(1, 7, 0, u, [flog_detect(1000, 0, 0.5, 0.25)], fw="old 8bcc")
+        s2 = flog_sector(2, 8, 0, u + 10_000_000, [d2], fw="new 1234")
+        out, _ = self._export(self._dump([s2, s1]))
+        with open(os.path.join(out, "csi.bin"), "rb") as f:
+            raw = f.read()
+        self.assertIn(b'"nsub":240,"fw":"new 1234","m_max":9.75,"sh":3}', raw)
+        self.assertIn(b'"nsub":229,"fw":"old 8bcc"}', raw)
+        js = [p for _, k, _, p in csi_record.iter_records(out) if k == "JS11"]
+        self.assertEqual([p["t_ms"] for p in js], [1000, 2000])
+        self.assertNotIn("sh", js[0])
+        self.assertEqual(js[1]["sh"] & 1, js[1]["present"])
+
+    def test_detect3_record_and_worst_line_length(self):
+        u = int(self.T0 * 1e6)
+        d3 = flog_rec(6, struct.pack("<IBhbHfff", 3000, 1, 999, -44, 240, 6.5, 0.25, 40.6)
+                      + struct.pack("<fB", 9.75, 0b00001)
+                      + struct.pack("<HHHHfBBBH", 20, 1, 0, 3, 41.5, 4, 4, 11, 1514))
+        out, _ = self._export(self._dump([flog_sector(1, 9, 0, u, [d3], fw="3caf978-dirty 0cb212b5")]))
+        with open(os.path.join(out, "csi.bin"), "rb") as f:
+            raw = f.read()
+        self.assertIn(b'"m_max":9.75,"sh":1,"np":20,"n_rx":1,"n_end":0,"n_inv":3,"mr_max":41.50,'
+                      b'"pk_q":4,"pk_bb":4,"pk_rate":11,"pk_len":1514}', raw)
+        # main.c json_emit's 512-byte buffer: the worst detect line, every
+        # float at the widest %.2f / %.1f a C float can print
+        big = -3.4028234663852886e38
+        worst = flog_export.detect3_json(4294967295, 1, 999, -128, 65535, big, big, big,
+                                         "x" * 16 + " ffffffff", big, 255, 65535, 65535, 65535,
+                                         65535, big, 255, 255, 31, 16383)
+        self.assertLess(len(worst), 512)
+        self.assertLess(len(flog_export.detect2_json(4294967295, 1, 999, -128, 65535, big, big,
+                                                     big, "x" * 25, big, 255)), 384)
+
+    def test_crc_reject_and_erased(self):
+        A = 1
+        good = flog_sector(1, A, 0, int(self.T0 * 1e6), [flog_detect(1, 0, 0.0, 0.0)])
+        bad = bytearray(flog_sector(2, A, 10, int(self.T0 * 1e6) + 10,
+                                    [flog_detect(2, 1, 9.0, 9.0)]))
+        bad[70] ^= 0xFF
+        out, _ = self._export(self._dump([good, bytes(bad), b"\xff" * 4096]))
+        meta = csi_record.load_meta(out)
+        self.assertEqual(meta["source"]["rejected"]["crc"], 1)
+        self.assertEqual(meta["source"]["rejected"]["erased"], 1)
+        self.assertEqual([p["t_ms"] for _, k, _, p in csi_record.iter_records(out)
+                          if k == "JS11"], [1])
+
+    def test_unclocked_boot_refused_or_dropped(self):
+        clocked = flog_sector(1, 1, 0, int(self.T0 * 1e6), [flog_detect(1, 0, 0.0, 0.0)])
+        unclocked = flog_sector(2, 2, 0, 0, [flog_detect(5, 1, 9.0, 9.0)])
+        dump = self._dump([clocked, unclocked])
+        with self.assertRaises(SystemExit) as cm, \
+                contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, os.path.join(self.tmp, "x")])
+        self.assertIn("00000002", str(cm.exception.code))
+        out, err = self._export(dump, "--drop-unclocked")
+        self.assertIn("dropped 1 sector", err)
+        self.assertEqual([p["t_ms"] for _, k, _, p in csi_record.iter_records(out)
+                          if k == "JS11"], [1])
+        # an anchor places it instead: boot 2's t_ms 5 at T0 + 100 s
+        out2, _ = self._export(dump, "--anchor", "2:5:%f" % (self.T0 + 100))
+        ts = [t for t, k, _, p in csi_record.iter_records(out2) if k == "JS11" and p["t_ms"] == 5]
+        self.assertAlmostEqual(ts[0], self.T0 + 100, places=3)
+
+    def test_assumed_empty_labels_and_fw_truncation(self):
+        import datetime as dt
+        day = dt.datetime(2026, 12, 1)
+        t0 = (day - dt.timedelta(hours=2)).timestamp()        # 22:00
+        recs = [flog_detect(int(h * 3600e3), 0, 0.0, 0.0) for h in range(0, 13)]
+        sec = flog_sector(1, 1, 0, int(t0 * 1e6), recs, fw="x" * 30)
+        out, _ = self._export(self._dump([sec]), "--empty-window", "00:00-08:00")
+        labels = csi_record.load_labels(out)
+        sets = [e for e in labels if e["event"] == "set"]
+        self.assertEqual(sets[0]["count"], 0)
+        self.assertAlmostEqual(sets[0]["t"], day.timestamp(), places=3)
+        self.assertIn("ASSUMED", sets[0]["note"])
+        self.assertIsNone(sets[1]["count"])
+        self.assertAlmostEqual(sets[1]["t"], (day + dt.timedelta(hours=8)).timestamp(), places=3)
+        # the 24-byte header field keeps 23 characters of "fw"
+        fw = [p["fw"] for _, k, _, p in csi_record.iter_records(out) if k == "JS11"][0]
+        self.assertEqual(fw, "x" * 23)
+
+
+class FakeLogBoard:
+    """A stand-in for csi_flog_dl.c, written from its protocol comment."""
+    NONCE, MAC = "00112233445566778899aabbccddeeff", "d0cf13e0023c"
+
+    def __init__(self, key, sectors, cut_after=None, greeting=None):
+        self.key, self.sectors, self.cut = key, sectors, cut_after
+        self.greeting = greeting or f"CL11DL 1 {self.NONCE} {self.MAC} 1520\n"
+        self.requests = []
+        self.ls = socket.create_server(("127.0.0.1", 0))
+        self.port = self.ls.getsockname()[1]
+        self.th = threading.Thread(target=self._run, daemon=True)
+        self.th.start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return
+            with c, c.makefile("rb") as f:
+                c.settimeout(5)
+                try:
+                    c.sendall(self.greeting.encode())
+                    line = f.readline(200).decode()
+                    self.requests.append(line)
+                    if not line:
+                        continue
+                    _get, seq, mac = line.split()
+                    if mac != flog_fetch.proof(self.key, self.NONCE, self.MAC, int(seq)):
+                        c.sendall(b"DENIED\n")
+                        continue
+                    pick = [x for x in self.sectors if struct.unpack("<I", x[8:12])[0] >= int(seq)]
+                    blob = b"".join(pick)
+                    c.sendall(b"OK %d\n" % len(pick) + blob[:self.cut])
+                except (OSError, ValueError):
+                    pass
+
+    def close(self):
+        self.ls.close()
+
+
+class TestFlogFetch(TmpDirCase):
+    KEY = "0123456789abcdef0123456789abcdef"
+
+    def setUp(self):
+        super().setUp()
+        u = int(1796050000.0 * 1e6)
+        self.sectors = [flog_sector(k, 7, 1000 * k, u + 1000 * k, [flog_detect(k, 0, 0.0, 0.0)])
+                        for k in range(1, 6)]
+        self.keyfile = os.path.join(self.tmp, "k")
+        with open(self.keyfile, "w") as f:
+            f.write(self.KEY + "\n")
+        os.chmod(self.keyfile, 0o600)
+
+    def _run(self, board, *extra):
+        out = os.path.join(self.tmp, "log%d.bin" % len(os.listdir(self.tmp)))
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            rc = flog_fetch.main([out, "--board", "127.0.0.1", "--port", str(board.port),
+                                  "--key-file", self.keyfile] + list(extra))
+        return rc, out, o.getvalue(), e.getvalue()
+
+    def _board(self, *a, **kw):
+        b = FakeLogBoard(*a, **kw)
+        self.addCleanup(b.close)
+        return b
+
+    def test_download_is_byte_identical_and_exports(self):
+        b = self._board(self.KEY, self.sectors)
+        rc, out, text, _ = self._run(b)
+        self.assertEqual(rc, 0)
+        with open(out, "rb") as f:
+            self.assertEqual(f.read(), b"".join(self.sectors))
+        self.assertIn("5 valid", text)
+        self.assertIn("seq 1..5, gaps 0", text)
+        self.assertNotIn(self.KEY, b.requests[0])          # the key never travels
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([out, os.path.join(self.tmp, "sess")])
+        self.assertEqual(self._run(b, "--from-seq", "4")[0], 0)
+        rc, out, text, _ = self._run(b, "--from-seq", "4")
+        self.assertIn("seq 4..5", text)
+
+    def test_hmac_vector(self):
+        # computed with: printf '%s' 'CL11DL1|<nonce>|<mac>|0' | openssl dgst -sha256 -hmac <key>
+        self.assertEqual(flog_fetch.proof(self.KEY, FakeLogBoard.NONCE, FakeLogBoard.MAC, 0),
+                         "20e371ef8c15598ec99be65654d28d5ed708633021d95d6358a0c2e2de57598d")
+
+    def test_refusals_and_broken_transfers(self):
+        rc, out, _, err = self._run(self._board("another key, long enough", self.sectors))
+        self.assertEqual((rc, os.path.exists(out)), (1, False))
+        self.assertIn("refused", err)
+        rc, out, _, err = self._run(self._board(self.KEY, self.sectors, cut_after=10000))
+        self.assertEqual((rc, os.path.exists(out)), (1, False))
+        self.assertEqual(os.path.getsize(out + ".partial"), 10000)
+        rc, _, _, err = self._run(self._board(self.KEY, self.sectors, greeting="HTTP/1.1 200 OK\n"))
+        self.assertIn("not a Step 11", err)
+        b = self._board(self.KEY, self.sectors)
+        rc, _, _, err = self._run(b, "--board-mac", "d0:cf:13:e0:02:84")
+        self.assertEqual(rc, 1)
+        self.assertIn("not d0:cf:13:e0:02:84", err)
+        for _ in range(100):                                # the fake board's thread
+            if b.requests:
+                break
+            time.sleep(0.02)
+        self.assertEqual(b.requests, [""])                  # no proof for the wrong board
+
+    def test_no_download_into_a_calibration(self):
+        C = flog_fetch.calibrating
+        for js in (None, {"state": "detect"}, {"state": "no_csi"},
+                   {"state": "leave-room", "remaining_s": 17000}):
+            self.assertIsNone(C(js))
+        for js in ({"state": "leave-room", "remaining_s": 120}, {"state": "warmup", "remaining_s": 3},
+                   {"state": "calib-A", "remaining_s": 9}, {"state": "calib-B"}, {"state": "save"}):
+            self.assertIn("calibrating", C(js))
+        b = self._board(self.KEY, self.sectors)
+        us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        us.bind(("127.0.0.1", 0))
+        self.addCleanup(us.close)
+
+        def answer():
+            _d, addr = us.recvfrom(200)
+            us.sendto(b"CS11 not this one", addr)
+            us.sendto(b'JS11{"t_ms":1,"state":"calib-B","present":0,"remaining_s":7}', addr)
+        th = threading.Thread(target=answer, daemon=True)
+        th.start()
+        rc, out, _, err = self._run(b, "--stream-port", str(us.getsockname()[1]))
+        th.join(5)
+        self.assertEqual((rc, os.path.exists(out), b.requests), (1, False, []))
+        self.assertIn("calib-B", err)
+
+    def test_key_file_rules_and_no_overwrite(self):
+        os.chmod(self.keyfile, 0o644)
+        b = self._board(self.KEY, self.sectors)
+        self.assertIn("chmod 600", self._run(b)[3])
+        os.chmod(self.keyfile, 0o600)
+        with open(self.keyfile, "w") as f:
+            f.write("short")
+        self.assertIn("shorter than 16", self._run(b)[3])
+        rc = None
+        with contextlib.redirect_stderr(io.StringIO()) as e:
+            rc = flog_fetch.main([self.keyfile, "--board", "127.0.0.1"])
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing to overwrite", e.getvalue())
+
+
+class TestPresenceDashboard(TmpDirCase):
+    B1, B2 = "http://b1", "http://b2"
+
+    def _dash(self, **kw):
+        self.labs = FakeLabs()
+        for u in (self.B1, self.B2):
+            self.labs.states[u] = {"rate": 50.0, "rssi": -45, "drops": 0, "js_age": 0.5,
+                                   "js": {"t_ms": 1, "state": "detect", "present": 0,
+                                          "motion_sd": 0.1, "dev_sd": 0.2, "nsub": 229},
+                                   "session": {"active": False}}
+        return presence_dashboard.Dashboard([("board 1", self.B1), ("board 2", self.B2)],
+                                            fetch=self.labs, **kw)
+
+    def test_verdicts_and_room(self):
+        d = self._dash()
+        d.poll_once(now=100.0)
+        v = d.view(now=100.0)
+        self.assertEqual(v["room"], "empty")
+        self.labs.states[self.B2]["js"] = dict(self.labs.states[self.B2]["js"], present=1, t_ms=2)
+        d.poll_once(now=101.0)
+        self.assertEqual(d.view(now=101.0)["room"], "present")
+        # calibrating board + an empty one -> unknown, never "empty"
+        self.labs.states[self.B2]["js"] = {"t_ms": 3, "state": "leave-room", "present": 0,
+                                           "remaining_s": 17000}
+        d.poll_once(now=102.0)
+        v = d.view(now=102.0)
+        self.assertEqual(v["room"], "unknown")
+        self.assertEqual(v["boards"][1]["live"]["verdict"], "calibrating")
+        self.assertIn("17000 s left", v["boards"][1]["live"]["why"])
+        # stale line -> unknown; server down -> offline, the other board still read
+        self.labs.states[self.B1]["js_age"] = 30.0
+        self.labs.down.add(self.B2)
+        d.poll_once(now=103.0)
+        v = d.view(now=103.0)
+        self.assertEqual(v["boards"][0]["live"]["verdict"], "unknown")
+        self.assertFalse(v["boards"][1]["live"]["ok"])
+        self.assertEqual(v["boards"][1]["since"]["verdict"], "offline")
+        self.assertEqual(v["room"], "unknown")
+
+    def test_signal_quality_and_packet_loss_is_unknown(self):
+        Q = presence_dashboard.Dashboard.quality_of
+        self.assertEqual(Q({"np": 22, "n_rx": 0}, 50.0), ("ok", None))
+        self.assertEqual(Q({"np": 22, "n_rx": 3}, 50.0)[0], "degraded")     # 14 % flagged
+        self.assertEqual(Q({"np": 15, "n_rx": 0}, 50.0)[0], "degraded")     # 30/s
+        self.assertEqual(Q({"np": 5, "n_rx": 0}, 50.0)[0], "poor")          # 10/s
+        self.assertEqual(Q({}, 12.0)[0], "poor")                             # stream rate only
+        d = self._dash()
+        self.labs.states[self.B1]["js"] = dict(self.labs.states[self.B1]["js"], np=4, n_rx=0)
+        d.poll_once(now=10.0)
+        b1 = d.view(now=10.0)["boards"][0]["live"]
+        self.assertEqual((b1["verdict"], b1["quality"]), ("unknown", "poor"))
+        self.assertIn("packet loss", b1["why"])
+        self.assertEqual(d.view(now=10.0)["room"], "unknown")      # never "empty" on loss
+
+    def test_history_dedupe_and_window(self):
+        d = self._dash()
+        d.poll_once(now=0.0)
+        d.poll_once(now=1.0)                      # same t_ms: not a new point
+        self.assertEqual(len(d.hist["board 1"]), 1)
+        self.labs.states[self.B1]["js"] = dict(self.labs.states[self.B1]["js"], t_ms=9)
+        d.poll_once(now=presence_dashboard.HIST_S + 5)
+        self.assertEqual(len(d.hist["board 1"]), 1)  # the old point aged out
+
+    def test_waterfall_one_size_and_normalised(self):
+        rows = [(float(i), 490, [10.0 * (1 + 0.1 * (k % 2)) * (2 if i % 2 else 1)
+                                 for k in range(8)]) for i in range(6)]
+        rows.append((6.0, 212, [99.0] * 8))
+        wf = presence_dashboard.Dashboard.waterfall(rows)
+        self.assertEqual(wf["csi_len"], 490)
+        self.assertEqual(wf["skipped_other_len"], 1)
+        self.assertEqual(len(wf["rows"]), 6)
+        # a whole-row gain change (AGC) leaves no trace after normalisation
+        for _, r in wf["rows"]:
+            for x in r:
+                self.assertAlmostEqual(x, 1.0, places=3)
+
+    def test_night_summary_window_share(self):
+        import datetime as dt
+        day = dt.datetime(2026, 12, 1)
+        t0 = (day - dt.timedelta(hours=1)).timestamp()           # 23:00
+        recs = [flog_state(0, "leave-room", 100)]
+        for i in range(1, 8 * 60):                               # one line a minute
+            recs.append(flog_detect(i * 60000, 1 if i % 10 == 0 else 0, 0.0, 0.0))
+        secs, cur = [], []
+        for r in recs:
+            if sum(map(len, cur)) + len(r) > 4096 - 64:
+                secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+                cur = []
+            cur.append(r)
+        secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+        dump = os.path.join(self.tmp, "n.bin")
+        with open(dump, "wb") as f:
+            f.write(b"".join(secs))
+        out = os.path.join(self.tmp, "night")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        n = presence_dashboard.summarise_night(out, presence_dashboard.parse_window("00:00-08:00"))
+        inside = [i for i in range(1, 480) if t0 + i * 60 >= day.timestamp()]
+        expect = sum(1 for i in inside if i % 10 == 0) / len(inside)
+        self.assertAlmostEqual(n["window_present_share"], round(expect, 4), places=4)
+        self.assertEqual(n["hours"][0]["detect_share"] < 1, True)   # the leave-room line
+        self.assertIsNone(n["shadow"])                 # no "sh" key in old records
+        self.assertFalse(any(h["no_log"] for h in n["hours"]))
+        d = self._dash(nights={"board 1": out}, empty_window="00:00-08:00")
+        self.assertIsNotNone(d.view()["boards"][0]["night"])
+        with self.assertRaises(ValueError):
+            self._dash(nights={"board 9": out})
+
+    def test_night_summary_shadow_shares(self):
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 2, 1, 0).timestamp()
+        recs = []
+        for i in range(100):                    # 01:00 + i s, all inside 00:00-08:00
+            sh = 0b00011 if i < 10 else (0b00001 if i < 20 else 0)   # N=1: 20 %, N=2: 10 %
+            recs.append(flog_rec(5, struct.pack("<IBhbHfff", 1000 * i, sh & 1, 0, -45, 229,
+                                                0.0, 0.0, 40.0) + struct.pack("<fB", 1.0, sh)))
+        secs, cur = [], []
+        for rr in recs:
+            if sum(map(len, cur)) + len(rr) > 4096 - 64:
+                secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur)); cur = []
+            cur.append(rr)
+        secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+        dump = os.path.join(self.tmp, "s.bin")
+        with open(dump, "wb") as f:
+            f.write(b"".join(secs))
+        out = os.path.join(self.tmp, "sess")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        n = presence_dashboard.summarise_night(out, presence_dashboard.parse_window("00:00-08:00"))
+        by = {r["n"]: r for r in n["shadow"]}
+        self.assertEqual(by[1]["in_window"], 0.2)
+        self.assertEqual(by[1]["in_window"], n["window_present_share"])
+        self.assertEqual(by[2]["in_window"], 0.1)
+        self.assertEqual(by[8]["in_window"], 0.0)
+        self.assertIsNone(by[1]["outside"])
+
+    def test_shadow_report_numbers(self):
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 2, 7, 59, 0).timestamp()   # 07:59:00, 2 lines/s
+        sh_lines = []                       # (sh bits, m_max)
+        sh_lines += [(0, 1.0)] * 20                           # 07:59:00-07:59:10 quiet
+        sh_lines += [(0b00001, 6.0)] * 2 + [(0, 1.0)] * 10     # blip: N=1 only
+        sh_lines += [(0b00011, 6.5)] * 3 + [(0, 1.0)] * 85     # blip: N=1 and N=2
+        # 08:00:00 onwards (outside 00:00-08:00): an arrival, N=8 never
+        sh_lines += [(0b00001, 7.0), (0b00011, 7.0), (0b00111, 7.0), (0b00111, 7.0),
+                     (0b01111, 7.0)] + [(0b01111, 7.0)] * 20 + [(0, 1.0)] * 10
+        recs = [flog_rec(5, struct.pack("<IBhbHfff", 500 * k, b & 1, 0, -45, 229, 0.0, 0.0, 40.0)
+                         + struct.pack("<fB", m, b)) for k, (b, m) in enumerate(sh_lines)]
+        secs, cur = [], []
+        for rr in recs:
+            if sum(map(len, cur)) + len(rr) > 4096 - 64:
+                secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur)); cur = []
+            cur.append(rr)
+        secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+        dump = os.path.join(self.tmp, "r.bin")
+        with open(dump, "wb") as f:
+            f.write(b"".join(secs))
+        out = os.path.join(self.tmp, "rs")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        r = shadow_report.analyse(out, presence_dashboard.parse_window("00:00-08:00"))
+        self.assertEqual(r["bit0_mismatch"], 0)
+        self.assertEqual((r["onsets_in_window"], r["onsets_with_m_max_over_trigger"]), (2, 2))
+        by = {p["n"]: p for p in r["per_n"]}
+        self.assertEqual(by[1]["in_window_episodes"], 2)
+        self.assertEqual(by[2]["in_window_episodes"], 1)
+        self.assertEqual(by[3]["in_window_episodes"], 0)
+        self.assertEqual(by[1]["outside_live_episodes"], 1)
+        self.assertEqual(by[1]["onset_delay_s_median"], 0.0)
+        self.assertEqual(by[2]["onset_delay_s_median"], 0.5)
+        self.assertEqual(by[3]["onset_delay_s_median"], 1.0)
+        self.assertEqual(by[5]["onset_delay_s_median"], 2.0)
+        self.assertEqual(by[8]["outside_missed_episodes"], 1)
+        self.assertAlmostEqual(by[1]["in_window_present"], 5 / 120, places=4)
+        md = shadow_report.to_markdown([r], "00:00-08:00")
+        self.assertIn("bit 0 != present: 0", md)
+        # a session without shadow bits is reported, not crashed on
+        old = os.path.join(self.tmp, "old")
+        with open(os.path.join(self.tmp, "o.bin"), "wb") as f:
+            f.write(flog_sector(1, 1, 0, int(t0 * 1e6), [flog_detect(1, 0, 0.0, 0.0)]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([os.path.join(self.tmp, "o.bin"), old])
+        self.assertIn("error", shadow_report.analyse(old, None))
+
+    def test_night_summary_marks_hours_with_no_log(self):
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 1, 20, 0).timestamp()
+        s1 = flog_sector(1, 1, 0, int(t0 * 1e6), [flog_detect(1000, 1, 0.0, 0.0)])
+        s2 = flog_sector(2, 2, 0, int((t0 + 4 * 3600) * 1e6), [flog_detect(1000, 1, 0.0, 0.0)])
+        dump = os.path.join(self.tmp, "g.bin")
+        with open(dump, "wb") as f:
+            f.write(s1 + s2)
+        out = os.path.join(self.tmp, "gs")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        n = presence_dashboard.summarise_night(out)
+        self.assertEqual([h["no_log"] for h in n["hours"]], [False, True, True, True, False])
+        self.assertEqual([h["hour"][-5:] for h in n["hours"]], ["20:00", "21:00", "22:00", "23:00", "00:00"])
+
+    def test_shadow_report_packet_diagnostics(self):
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 3, 2, 0, 0).timestamp()          # inside 00:00-08:00
+        lines = [(0, 1.0, 0, 20, 0)] * 10 + [(1, 40.0, 4, 20, 2)] + [(0, 1.0, 0, 20, 0)] * 10 \
+            + [(1, 12.0, 0, 20, 0)] + [(0, 1.0, 0, 20, 1)] * 10
+        recs = [flog_rec(6, struct.pack("<IBhbHfff", 500 * k, sh, 0, -45, 229, 0.0, 0.0, 40.0)
+                         + struct.pack("<fB", 1.0, sh)
+                         + struct.pack("<HHHHfBBBH", np_, 0, 0, ninv, mr, pq, 4, 11, 1514))
+                for k, (sh, mr, pq, np_, ninv) in enumerate(lines)]
+        dump = os.path.join(self.tmp, "d.bin")
+        with open(dump, "wb") as f:
+            f.write(flog_sector(1, 1, 0, int(t0 * 1e6), recs))
+        out = os.path.join(self.tmp, "ds")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        r = shadow_report.analyse(out, presence_dashboard.parse_window("00:00-08:00"))
+        dg = r["diag"]
+        self.assertEqual((dg["onset_peaks"], dg["onset_peaks_flagged"]), (2, 1))
+        self.assertEqual(dg["in_window"]["np"], 20 * len(lines))
+        self.assertEqual(dg["in_window"]["n_inv"], 2 + 10)
+        self.assertIn("flagged in **1**", shadow_report.to_markdown([r], "00:00-08:00"))
+
+    def test_occupancy_windows(self):
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 4, 7, 50).timestamp()          # 07:50-08:10 at 2 Hz
+        recs = []
+        for k in range(2400):
+            t = 500 * k
+            sec = k / 2
+            if sec < 600:
+                pr = 1 if k % 20 == 0 else 0                        # 5 % blips: empty
+            else:
+                pr = 1 if k % 5 else 0                              # 80 %: occupied
+            recs.append(flog_detect(t, pr, 0.0, 0.0))
+        secs, cur = [], []
+        for rr in recs:
+            if sum(map(len, cur)) + len(rr) > 4096 - 64:
+                secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur)); cur = []
+            cur.append(rr)
+        secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+        dump = os.path.join(self.tmp, "o.bin")
+        with open(dump, "wb") as f:
+            f.write(b"".join(secs))
+        out = os.path.join(self.tmp, "os")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        oc = shadow_report.occupancy(out, presence_dashboard.parse_window("00:00-08:00"),
+                                     presence_dashboard.parse_window("08:00-09:00"))
+        self.assertEqual(oc["empty"], {"windows": 2, "called_occupied": 0})
+        self.assertEqual(oc["busy"], {"windows": 2, "called_occupied": 2})
+
+    def test_stuck_board_and_calibration_that_does_not_fit(self):
+        # 2026-12-03: board 1 was "present" for 8 h on a stale calibration and
+        # the report called it 0.13 false alarms per hour
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 5, 1, 0).timestamp()
+        def session(name, present, motion):
+            recs = [flog_detect(500 * k, present, motion, 0.0) for k in range(3600)]
+            secs, cur = [], []
+            for rr in recs:
+                if sum(map(len, cur)) + len(rr) > 4096 - 64:
+                    secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur)); cur = []
+                cur.append(rr)
+            secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+            dump, out = os.path.join(self.tmp, name + ".bin"), os.path.join(self.tmp, name)
+            with open(dump, "wb") as f:
+                f.write(b"".join(secs))
+            with contextlib.redirect_stdout(io.StringIO()):
+                flog_export.main([dump, out])
+            return out
+        win = presence_dashboard.parse_window("00:00-08:00")
+        stuck, deaf, good = (session("stuck", 1, 4.5), session("deaf", 0, -2.6),
+                             session("good", 0, -0.1))
+        fa = shadow_report.false_alarms(stuck, win)
+        self.assertEqual((fa["stuck"], fa["baseline_fits"], fa["present_share"]), (True, False, 1.0))
+        md = shadow_report.to_markdown([shadow_report.analyse(stuck, win)], "00:00-08:00")
+        self.assertIn("STUCK ON", md)
+        self.assertIn("Too high", md)
+        md = shadow_report.to_markdown([shadow_report.analyse(deaf, win)], "00:00-08:00")
+        self.assertIn("a quiet night here proves little", md)
+        self.assertNotIn("STUCK ON", md)
+        md = shadow_report.to_markdown([shadow_report.analyse(good, win)], "00:00-08:00")
+        self.assertNotIn("DOES NOT FIT", md)
+
+    def test_report_says_which_night_it_scored(self):
+        # 2026-12-04: no power overnight, so the ring still held the night
+        # before and the report scored it again without a word
+        import datetime as dt
+        def part(day, hour, boot, seq0, n):
+            t0 = int(dt.datetime(2026, 12, day, hour, 0).timestamp() * 1e6)
+            secs, cur = [], []
+            for k in range(n):
+                rr = flog_detect(500 * k, 0, 0.0, 0.0)
+                if sum(map(len, cur)) + len(rr) > 4096 - 64:
+                    secs.append(flog_sector(seq0 + len(secs), boot, 0, t0, cur)); cur = []
+                cur.append(rr)
+            secs.append(flog_sector(seq0 + len(secs), boot, 0, t0, cur))
+            return secs
+        def report(name, secs):
+            dump, out = os.path.join(self.tmp, name + ".bin"), os.path.join(self.tmp, name)
+            with open(dump, "wb") as f:
+                f.write(b"".join(secs))
+            with contextlib.redirect_stdout(io.StringIO()):
+                flog_export.main([dump, out])
+            win = presence_dashboard.parse_window("00:00-08:00")
+            r = shadow_report.analyse(out, win)
+            return r["coverage"], shadow_report.to_markdown([r], "00:00-08:00")
+        night3 = part(3, 1, 1, 1, 7200)                       # 01:00-02:00 on the 3rd
+        cov, md = report("lost", night3 + part(4, 10, 2, 1000, 1200))    # then 10:00 on the 4th
+        self.assertEqual([s["from"] for s in cov["spans"]], ["2026-12-03 01:00"])
+        self.assertEqual(cov["spans"][0]["hours"], 1.0)
+        self.assertEqual(cov["newest_window"], "2026-12-04 00:00 - 2026-12-04 08:00")
+        self.assertEqual(cov["newest_share"], 0.0)
+        self.assertIn("THE NEWEST NIGHT IS NOT IN THIS LOG", md)
+        full = part(4, 0, 2, 1000, 8 * 7200)                  # the whole night of the 4th
+        cov, md = report("kept", night3 + full)
+        self.assertEqual(len(cov["spans"]), 2)
+        self.assertGreater(cov["newest_share"], 0.99)
+        self.assertNotIn("NOT IN THIS LOG", md)
+        self.assertIn("pool all the spans", md)
+
+    def test_false_alarms_per_hour_and_calibration_night(self):
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 5, 0, 30).timestamp()
+        recs = [flog_state(0, "leave-room", 10), flog_state(1000, "warmup", 5),
+                flog_state(6000, "calib-A", 15), flog_state(21000, "calib-B", 15)]
+        # one hour at 2 Hz from 01:00, three blips of 3 lines (1.5 s) each
+        base = 30 * 60 * 1000
+        for k in range(7200):
+            pr = 1 if k in (100, 101, 102, 2000, 2001, 2002, 5000, 5001, 5002) else 0
+            recs.append(flog_detect(base + 500 * k, pr, 0.0, 0.0))
+        secs, cur = [], []
+        for rr in recs:
+            if sum(map(len, cur)) + len(rr) > 4096 - 64:
+                secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur)); cur = []
+            cur.append(rr)
+        secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+        dump = os.path.join(self.tmp, "fa.bin")
+        with open(dump, "wb") as f:
+            f.write(b"".join(secs))
+        out = os.path.join(self.tmp, "fas")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        fa = shadow_report.false_alarms(out, presence_dashboard.parse_window("00:00-08:00"))
+        self.assertEqual((fa["episodes"], fa["hours"], fa["per_hour"]), (3, 1.0, 3.0))
+        self.assertEqual(fa["longest_s"], 1.5)
+        self.assertEqual(fa["calibrated"], ["2026-12-05 00:30"])
+        self.assertIs(fa["same_night"], True)
+
+    def test_http_guard(self):
+        d = self._dash()
+        presence_dashboard.Handler.dash = d
+        srv = presence_dashboard.Server(("127.0.0.1", 0), presence_dashboard.Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/api/all")
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertIn("boards", json.loads(r.read()))
+            c.request("GET", "/api/all", headers={"Host": "evil.example"})
+            r = c.getresponse(); r.read()
+            self.assertEqual(r.status, 403)
+            c.request("GET", "/")
+            r = c.getresponse()
+            self.assertIn(b"Presence dashboard", r.read())
+            c.close()
         finally:
             srv.shutdown()
             srv.server_close()

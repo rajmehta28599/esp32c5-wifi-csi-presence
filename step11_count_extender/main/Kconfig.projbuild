@@ -83,10 +83,14 @@ menu "ESP32-C5 CSI Human Detector (Step 11: count lab + extender)"
         config CSI_CAL_LEAVE_ROOM_S
             int "Grace period before calibration starts (seconds)"
             default 10
-            range 0 120
+            range 0 43200
             help
-                Countdown after boot so you have time to walk out of the
-                room before measurement begins.
+                Countdown after boot (and after a button recalibration) so
+                you have time to walk out of the room before measurement
+                begins. Up to 12 h (2026-11-30): a long value delays an
+                unattended calibration into the night, when the room is
+                empty (e.g. 18000 = calibrate 5 h after the board is
+                powered). The board does not detect during the countdown.
 
         config CSI_SELECT_MIN_AMP
             int "Subcarrier selection: minimum mean amplitude (x100)"
@@ -109,6 +113,24 @@ menu "ESP32-C5 CSI Human Detector (Step 11: count lab + extender)"
             int "Motion release threshold, hundredths of a std dev"
             default 250
             range 50 5000
+
+        config CSI_MOTION_SHADOW
+            bool "Log shadow decisions for a motion debounce (log only)"
+            default n
+            help
+                Adds two keys after "fw" on the detect JSON line (and to
+                the flash log): "m_max", the largest motion_sd since the
+                previous line, and "sh", bits 0..4 = the presence the
+                detector WOULD report if the motion trigger needed
+                N = 1, 2, 3, 5, 8 packets in a row at or above the motion
+                threshold (same release, static branch and hold). Feeds
+                nothing: the LED, "present" and the stream decision are
+                unchanged. Bit 0 (N = 1) is the live rule and must equal
+                "present". For choosing a debounce from real nights
+                (2026-12-01). Since 2026-12-02 (D-181) it also logs packet
+                diagnostics: "np", "n_rx", "n_end", "n_inv" (packets and
+                rx_ctrl quality flags), "mr_max" (raw, unsmoothed M peak)
+                and that packet's "pk_q", "pk_bb", "pk_rate", "pk_len".
 
         config CSI_STATIC_SIGMA_X100
             int "Static-presence trigger, hundredths of a std dev"
@@ -311,6 +333,72 @@ menu "ESP32-C5 CSI Human Detector (Step 11: count lab + extender)"
             default 4
             range 1 10
             depends on CSI_EXTENDER
+
+    endmenu
+
+    menu "Flash log (no lab PC)"
+
+        config CSI_FLASH_LOG
+            bool "Keep a rolling log in the 'csilog' flash partition"
+            default n
+            help
+                For nights with no lab PC. Logs every JSON line (as a
+                compact record), one raw CSI frame every
+                CSI_FLASH_LOG_CSI_PERIOD_MS and a record per boot into a
+                ring of 4 KB sectors in a data partition labelled
+                "csilog" (subtype 0x40). Needs a partition table that has
+                one, e.g. partitions_log8m.csv with an 8 MB flash size;
+                without it the log is off and everything else runs. Read
+                it back with esptool read-flash, or over Wi-Fi with
+                CSI_FLASH_LOG_DL_KEY, and turn it into a count-lab
+                session with tools/count_lab/flog_export.py.
+                Format: main/csi_flog.h.
+
+        config CSI_FLASH_LOG_CSI_PERIOD_MS
+            int "One raw CSI frame every N ms"
+            default 10000
+            range 100 600000
+            help
+                Only used with CSI_FLASH_LOG. With a 500 ms JSON period
+                and 10000, a 6 MB partition held 18.5 h on 2026-12-01
+                (measured); 30000 with CSI_MOTION_SHADOW is estimated at
+                about 21.8 h.
+
+        config CSI_FLASH_LOG_MAX_SECTORS
+            int "Use at most N sectors (0 = the whole partition)"
+            default 0
+            range 0 65535
+            help
+                Only used with CSI_FLASH_LOG. A small value makes the ring
+                wrap within minutes, for testing.
+
+        config CSI_FLASH_LOG_SNTP_SERVER
+            string "SNTP server for wall-clock time (empty = none)"
+            default "time.google.com"
+            help
+                Only used with CSI_FLASH_LOG. Each sector then carries the
+                Unix time, so the export can place records on the clock
+                even after reboots.
+
+        config CSI_FLASH_LOG_DL_KEY
+            string "Key for downloading the log over Wi-Fi (empty = off)"
+            default ""
+            help
+                Only used with CSI_FLASH_LOG. The log shows when the room
+                was occupied, so the download port stays closed without a
+                key of at least 16 characters; use a random one, e.g.
+                python3 -c "import secrets; print(secrets.token_hex(16))".
+                tools/count_lab/flog_fetch.py proves the key without
+                sending it. Read-only; the log itself is not encrypted on
+                the network. Protocol: main/csi_flog_dl.c. Keep the key in
+                sdkconfig (git-ignored), never in sdkconfig.defaults.
+
+        config CSI_FLASH_LOG_DL_PORT
+            int "TCP port of the log download"
+            default 5012
+            range 1024 65535
+            help
+                Only used with CSI_FLASH_LOG and a CSI_FLASH_LOG_DL_KEY.
 
     endmenu
 

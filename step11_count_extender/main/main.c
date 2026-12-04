@@ -39,10 +39,21 @@
  *  for - nothing in this firmware counts.
  *
  *  JSON OUTPUT (one line every CSI_JSON_PERIOD_MS: Step 08's keys, then
- *  Step 11's "fw" appended after the last one on the detect line only)
+ *  Step 11's "fw", "m_max", "sh" appended after the last one, on the
+ *  detect line only)
  *    JSON {"t_ms":123456,"state":"detect","present":1,"motion_sd":7.4,
  *          "dev_sd":1.2,"level":148,"rssi":-46,"rate_hz":49.6,"nsub":52,
- *          "fw":"<app version, <=16 chars> <first 4 bytes of the ELF SHA-256>"}
+ *          "fw":"<app version, <=16 chars> <first 4 bytes of the ELF SHA-256>",
+ *          "m_max":9.1,"sh":31}
+ *    m_max: largest motion_sd since the previous line; sh: bits 0..4 =
+ *    the presence the detector WOULD report if motion needed N = 1, 2, 3,
+ *    5, 8 packets in a row (log only, D-180; bit 0 == present). Then
+ *    (D-181) "np","n_rx","n_end","n_inv": packets since the previous line
+ *    and how many had rx_state != 0, rxend_state != 0, channel estimate
+ *    invalid; "mr_max": the largest raw (unsmoothed) M in sigma; "pk_q",
+ *    "pk_bb","pk_rate","pk_len": that packet's quality bits (1 rx_state,
+ *    2 rxend, 4 estimate invalid), cur_bb_format, rate, sig_len. All null
+ *    unless CSI_MOTION_SHADOW.
  *
  *  STATUS LINE (every 10 s)
  *    stream: sent N dropped M subscriber ip:port|none (...) | detector fed X
@@ -85,6 +96,7 @@
 
 #include "csi_baseline.h"
 #include "csi_stream.h"
+#include "csi_flog.h"
 
 static const char *TAG = "csi-human";
 
@@ -116,8 +128,17 @@ typedef struct {
     uint8_t  fwi;
     int8_t   rssi;
     uint8_t  channel;
+    uint8_t  q;          /* D-181 quality bits Q_*, 0 = nothing flagged   */
+    uint8_t  bb;         /* rx_ctrl.cur_bb_format                         */
+    uint8_t  rate;       /* rx_ctrl.rate                                  */
+    uint16_t sig_len;    /* rx_ctrl.sig_len                               */
     int8_t   buf[CSI_MAX_CSI_BYTES];
 } csi_raw_t;
+
+/* D-181 (2026-12-02): per-frame quality bits from rx_ctrl, logged only. */
+#define Q_RX_STATE   0x01   /* rx_state != 0                    */
+#define Q_RXEND      0x02   /* rxend_state != 0                 */
+#define Q_EST_INVAL  0x04   /* rx_channel_estimate_info_vld == 0 */
 
 static QueueHandle_t      s_raw_q;
 static EventGroupHandle_t s_wifi_events;
@@ -240,12 +261,25 @@ static void csi_rx_callback(void *ctx, wifi_csi_info_t *info)
     }
 #endif
 
+    uint8_t q = 0;
+#if CONFIG_SOC_WIFI_MAC_VERSION_NUM == 3
+    /* esp_wifi_he_types.h (v6.1) :189, :224, :243 */
+    if (info->rx_ctrl.rx_state)                      q |= Q_RX_STATE;
+    if (info->rx_ctrl.rxend_state)                   q |= Q_RXEND;
+    if (!info->rx_ctrl.rx_channel_estimate_info_vld) q |= Q_EST_INVAL;
+    if (q) flags |= CS11_FLAG_RX_SUSPECT;
+#endif
+
     if (!ctrl && (!known || (flags & CS11_FLAG_FROM_AP))) {
         csi_raw_t r;
         r.len     = info->len;
         r.fwi     = info->first_word_invalid ? 1 : 0;
         r.rssi    = info->rx_ctrl.rssi;
         r.channel = info->rx_ctrl.channel;
+        r.q       = q;
+        r.bb      = (uint8_t)info->rx_ctrl.cur_bb_format;
+        r.rate    = (uint8_t)info->rx_ctrl.rate;
+        r.sig_len = (uint16_t)info->rx_ctrl.sig_len;
         memcpy(r.buf, info->buf, info->len);
         if (xQueueSend(s_raw_q, &r, 0) != pdTRUE) {
             s_dropped++;
@@ -258,6 +292,7 @@ static void csi_rx_callback(void *ctx, wifi_csi_info_t *info)
     }
 
     stream_offer(info, flags, t_us);
+    flog_offer_csi(info, flags, t_us);   /* CSI_FLASH_LOG: 1 per period, FED only */
 }
 
 /* ------------------------------------------------------------------ */
@@ -486,7 +521,11 @@ static const char *phase_name(phase_t p)
 /* "fw" on the detect line: the app version (at most 16 characters) and the
  * first 4 bytes of the ELF SHA-256, so a lab recording names the image
  * that made it. Built once; '"' and '\\' are replaced, so it is safe inside
- * a JSON string. Worst-case detect line stays under the 256-byte buffer. */
+ * a JSON string. Line buffer 512 bytes (2026-12-02; 384 on 12-01, 256
+ * before): the worst detect line, every float at the widest %.2f a float
+ * can print (43 chars), a 25-char fw and the D-180/D-181 keys, is about
+ * 460 characters (test: tools count_lab TestFlogExport); with |sigma| <
+ * 1e6 about 310. csi_stream.c CS11_JSON_MAX matches. */
 static char s_fw[32];
 
 static void fw_init(void)
@@ -503,7 +542,7 @@ static void fw_init(void)
 static void json_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void json_emit(const char *fmt, ...)
 {
-    char line[256];
+    char line[512];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -550,6 +589,14 @@ static void status_log(void)
      * host is subscribed). */
     ESP_LOGI(TAG, "memory: free heap %" PRIu32 " min %" PRIu32 " | stream task stack free %" PRIu32 " B",
              esp_get_free_heap_size(), esp_get_minimum_free_heap_size(), st.stack_free);
+#if CONFIG_CSI_FLASH_LOG
+    flog_stats_t fl;
+    flog_get_stats(&fl);
+    ESP_LOGI(TAG, "flash log: %s, sector %" PRIu32 "/%" PRIu32 ", seq %" PRIu32 ", written %" PRIu32
+                  ", lost %" PRIu32 ", errors %" PRIu32 ", clock %s",
+             fl.on ? "on" : "OFF", fl.next_sector, fl.sectors, fl.seq, fl.written,
+             fl.lost, fl.errors, fl.clock ? "set" : "not set");
+#endif
 
     bool known;
     uint8_t b[6], o[6];
@@ -580,6 +627,82 @@ static void status_log(void)
     prev_fed = fed;
     prev_skipped = skipped;
 }
+
+/* ------------------------------------------------------------------ */
+/*  Shadow motion debounce (CONFIG_CSI_MOTION_SHADOW, 2026-12-01)       */
+/*                                                                     */
+/*  Log-only. For each N in SH_N the decision the live detector would  */
+/*  make if the motion flag needed N consecutive packets at or above   */
+/*  THR_MOTION (same release, static branch and hold). Feeds nothing:  */
+/*  LED, "present" and the stream are unchanged. N = 1 is the live     */
+/*  rule, so bit 0 must always equal "present" (a built-in check).     */
+/*  Why: the 2026-11-30 night's false "present" blips came from brief  */
+/*  motion spikes (flash log; ~/ESP32C5_CSI_logs/2026-12-01_read).     */
+/* ------------------------------------------------------------------ */
+#if CONFIG_CSI_MOTION_SHADOW
+static const uint8_t SH_N[] = { 1, 2, 3, 5, 8 };
+#define SH_K (sizeof(SH_N) / sizeof(SH_N[0]))
+static uint16_t s_sh_run;                 /* packets in a row >= THR_MOTION */
+static bool     s_sh_motion[SH_K], s_sh_present[SH_K];
+static int64_t  s_sh_last[SH_K];
+static float    s_sh_mmax = -1e9f;        /* max m_sigma since the last JSON */
+/* D-181 packet diagnostics since the last JSON line */
+typedef struct {
+    uint16_t np, n_rx, n_end, n_inv;   /* packets, and per quality bit     */
+    float    mr;                       /* max raw (unsmoothed) M, sigma    */
+    uint8_t  pk_q, pk_bb, pk_rate;     /* that packet's q, format, rate    */
+    uint16_t pk_len;                   /* and sig_len                      */
+} pkt_diag_t;
+static pkt_diag_t s_pd = { .mr = -1e9f };
+
+static void diag_step(const csi_raw_t *r, float raw_sigma)
+{
+    if (s_pd.np < 65535) s_pd.np++;
+    if ((r->q & Q_RX_STATE)  && s_pd.n_rx  < 65535) s_pd.n_rx++;
+    if ((r->q & Q_RXEND)     && s_pd.n_end < 65535) s_pd.n_end++;
+    if ((r->q & Q_EST_INVAL) && s_pd.n_inv < 65535) s_pd.n_inv++;
+    if (raw_sigma > s_pd.mr) {
+        s_pd.mr = raw_sigma;
+        s_pd.pk_q = r->q; s_pd.pk_bb = r->bb; s_pd.pk_rate = r->rate; s_pd.pk_len = r->sig_len;
+    }
+}
+
+static void shadow_reset(void)
+{
+    s_sh_run = 0;
+    memset(s_sh_motion, 0, sizeof(s_sh_motion));
+    memset(s_sh_present, 0, sizeof(s_sh_present));
+    memset(s_sh_last, 0, sizeof(s_sh_last));
+}
+
+static void shadow_step(float m_sigma, bool static_flag, int64_t now)
+{
+    s_sh_run = (m_sigma >= THR_MOTION) ? (s_sh_run < 60000 ? s_sh_run + 1 : s_sh_run) : 0;
+    if (m_sigma > s_sh_mmax) s_sh_mmax = m_sigma;
+    for (unsigned i = 0; i < SH_K; i++) {
+        if (!s_sh_motion[i] && s_sh_run >= SH_N[i])          s_sh_motion[i] = true;
+        else if (s_sh_motion[i] && m_sigma < THR_RELEASE)     s_sh_motion[i] = false;
+        bool trig = s_sh_motion[i] || static_flag;
+        if (trig) s_sh_last[i] = now;
+        s_sh_present[i] = trig || (s_sh_present[i] && s_sh_last[i] &&
+                                   (now - s_sh_last[i]) / 1000 < CONFIG_CSI_PRESENCE_HOLD_MS);
+    }
+}
+
+#if CONFIG_CSI_JSON_PERIOD_MS > 0
+/* bits 0..4 = shadow present for N = 1, 2, 3, 5, 8; resets the max */
+static unsigned shadow_take(float *m_max)
+{
+    unsigned bits = 0;
+    for (unsigned i = 0; i < SH_K; i++) bits |= s_sh_present[i] ? (1u << i) : 0u;
+    *m_max = s_sh_mmax;
+    s_sh_mmax = -1e9f;
+    return bits;
+}
+#endif
+#else
+static inline void shadow_reset(void) { }
+#endif
 
 static void pipeline_task(void *arg)
 {
@@ -625,6 +748,7 @@ static void pipeline_task(void *arg)
             motion_flag  = false;
             static_since = 0;
             last_trigger = 0;
+            shadow_reset();
             led_set(false);
             /* Re-seed the EMAs from the next packet. Carrying s_fast/s_slow
              * over from the old room state would make phase A's statistics
@@ -650,6 +774,7 @@ static void pipeline_task(void *arg)
             ESP_LOGW(TAG, "BSSID changed - re-locking the CSI shape; presence UNKNOWN until detecting again");
             present = motion_flag = false;
             static_since = last_trigger = 0;
+            shadow_reset();
             led_set(false);
             ema_init = live_init = false;
             no_csi = reseed_fast = false;
@@ -1000,6 +1125,10 @@ static void pipeline_task(void *arg)
             bool new_present = trigger ||
                 (present && last_trigger &&
                  (now - last_trigger) / 1000 < CONFIG_CSI_PRESENCE_HOLD_MS);
+#if CONFIG_CSI_MOTION_SHADOW
+            shadow_step(m_sigma, static_flag, now);
+            diag_step(&r, (s_base.m_std > 0) ? (M - s_base.m_mean) / s_base.m_std : 0.0f);
+#endif
 
             if (new_present != present) {
                 present = new_present;
@@ -1021,11 +1150,46 @@ static void pipeline_task(void *arg)
                 next_json = now + CONFIG_CSI_JSON_PERIOD_MS * 1000LL;
                 /* Step 08's keys, then Step 11's "fw" after the last one
                  * (JSON keys are append-only). */
+#if CONFIG_CSI_MOTION_SHADOW
+                /* Step 11 shadow keys after "fw" (append-only): "m_max" =
+                 * max motion_sd since the previous line, "sh" = shadow
+                 * present bits for N = 1, 2, 3, 5, 8 (bit 0 == present). */
+                float m_max;
+                unsigned sh = shadow_take(&m_max);
+                pkt_diag_t pd = s_pd;
+                s_pd = (pkt_diag_t){ .mr = -1e9f };
+                /* D-181 keys after "sh" (append-only): packets since the
+                 * previous line, per quality bit, the max raw (unsmoothed)
+                 * M in sigma and that packet's q / bb_format / rate /
+                 * sig_len. Logged only. */
                 json_emit("{\"t_ms\":%" PRIu32 ",\"state\":\"detect\",\"present\":%d,"
                           "\"motion_sd\":%.2f,\"dev_sd\":%.2f,\"level\":%d,"
-                          "\"rssi\":%d,\"rate_hz\":%.1f,\"nsub\":%u,\"fw\":\"%s\"}",
+                          "\"rssi\":%d,\"rate_hz\":%.1f,\"nsub\":%u,\"fw\":\"%s\","
+                          "\"m_max\":%.2f,\"sh\":%u,\"np\":%u,\"n_rx\":%u,\"n_end\":%u,"
+                          "\"n_inv\":%u,\"mr_max\":%.2f,\"pk_q\":%u,\"pk_bb\":%u,"
+                          "\"pk_rate\":%u,\"pk_len\":%u}",
+                          (uint32_t)(now / 1000), present ? 1 : 0,
+                          m_sigma, d_sigma, level, r.rssi, rate_hz, s_base.n_selected, s_fw,
+                          m_max, sh, pd.np, pd.n_rx, pd.n_end, pd.n_inv, pd.mr,
+                          pd.pk_q, pd.pk_bb, pd.pk_rate, pd.pk_len);
+                flog_detect3((uint32_t)(now / 1000), present, m_sigma, d_sigma, level,
+                             r.rssi, rate_hz, s_base.n_selected, m_max, sh,
+                             pd.np, pd.n_rx, pd.n_end, pd.n_inv, pd.mr,
+                             pd.pk_q, pd.pk_bb, pd.pk_rate, pd.pk_len);
+#else
+                /* The D-180 keys as null: the key set never depends on
+                 * Kconfig (ARCHITECTURE §7.1 item 3). */
+                json_emit("{\"t_ms\":%" PRIu32 ",\"state\":\"detect\",\"present\":%d,"
+                          "\"motion_sd\":%.2f,\"dev_sd\":%.2f,\"level\":%d,"
+                          "\"rssi\":%d,\"rate_hz\":%.1f,\"nsub\":%u,\"fw\":\"%s\","
+                          "\"m_max\":null,\"sh\":null,\"np\":null,\"n_rx\":null,"
+                          "\"n_end\":null,\"n_inv\":null,\"mr_max\":null,\"pk_q\":null,"
+                          "\"pk_bb\":null,\"pk_rate\":null,\"pk_len\":null}",
                           (uint32_t)(now / 1000), present ? 1 : 0,
                           m_sigma, d_sigma, level, r.rssi, rate_hz, s_base.n_selected, s_fw);
+                flog_detect((uint32_t)(now / 1000), present, m_sigma, d_sigma, level,
+                            r.rssi, rate_hz, s_base.n_selected);
+#endif
             }
 #endif
 
@@ -1058,6 +1222,7 @@ periodic:
             motion_flag  = false;
             static_since = 0;
             last_trigger = 0;
+            shadow_reset();
             if (present) {
                 present = false;
                 led_set(false);
@@ -1070,6 +1235,7 @@ periodic:
             next_json = esp_timer_get_time() + CONFIG_CSI_JSON_PERIOD_MS * 1000LL;
             json_emit("{\"t_ms\":%" PRIu32 ",\"state\":\"no_csi\",\"present\":0}",
                       (uint32_t)(esp_timer_get_time() / 1000));
+            flog_state((uint32_t)(esp_timer_get_time() / 1000), "no_csi", -1);
         }
 #endif
 
@@ -1104,6 +1270,8 @@ periodic:
                           "\"remaining_s\":%d}",
                           (uint32_t)(esp_timer_get_time() / 1000),
                           phase_name(phase), remain > 0 ? remain : 0);
+                flog_state((uint32_t)(esp_timer_get_time() / 1000), phase_name(phase),
+                           remain > 0 ? remain : 0);
 #endif
             } else if (wrong_shape > accepted && accepted > 0) {
                 ESP_LOGW(TAG, "most packets have the wrong CSI shape (%" PRIu32 " vs %" PRIu32 ")",
@@ -1713,6 +1881,12 @@ void app_main(void)
     /* After esp_netif_init (inside wifi_init_sta): the sender opens a
      * lwIP socket. Before the join, so it is listening by GOT_IP. */
     stream_init();
+#if CONFIG_CSI_JSON_PERIOD_MS > 0
+    flog_init(s_fw);
+#else
+    flog_init("");
+#endif
+    flog_dl_init();
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_events,
                                            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,

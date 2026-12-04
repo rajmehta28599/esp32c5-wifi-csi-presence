@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Presence dashboard - ESP32-C5 CSI</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f6f6f4; --surface-1: #ffffff; --line: #e3e2de; --grid: #eeede9;
+  --text-primary: #191919; --text-secondary: #666666; --mute: #8a8984;
+  --series-1: #257de0; --series-2: #f47230;
+  --band: rgba(37,125,224,.14);
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --div-lo: #1757ac; --div-mid: #efefef; --div-hi: #c42b2b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0f0f0f; --surface-1: #191919; --line: #2f2f2c; --grid: #262624;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --mute: #7d7c77;
+    --series-1: #338ced; --series-2: #e76624;
+    --band: rgba(51,140,237,.20);
+    --div-lo: #338ced; --div-mid: #383838; --div-hi: #eb6263;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0f0f0f; --surface-1: #191919; --line: #2f2f2c; --grid: #262624;
+  --text-primary: #efefef; --text-secondary: #9c9c9c; --mute: #7d7c77;
+  --series-1: #338ced; --series-2: #e76624;
+  --band: rgba(51,140,237,.20);
+  --div-lo: #338ced; --div-mid: #383838; --div-hi: #eb6263;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--page); color: var(--text-primary); min-height: 100vh;
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding: 20px 24px 40px; }
+header { display: flex; flex-wrap: wrap; gap: 16px 28px; align-items: center; margin-bottom: 18px; }
+h1 { font-size: 18px; margin: 0; font-weight: 600; }
+.sub { color: var(--text-secondary); font-size: 13px; }
+.hero { display: flex; align-items: center; gap: 12px; padding: 10px 18px; border-radius: 12px;
+  background: var(--surface-1); border: 1px solid var(--line); }
+.hero .big { font-size: 26px; font-weight: 650; letter-spacing: .02em; }
+.dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
+.spacer { flex: 1; }
+button.tbtn { background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 10px; cursor: pointer; font: inherit; font-size: 13px; }
+.boards { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 18px; }
+.card { background: var(--surface-1); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+.card h2 { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 10px; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+  font-size: 13px; font-weight: 600; border: 1px solid var(--line); }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0 6px; }
+.tile { border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; }
+.tile .k { font-size: 11px; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .04em; }
+.tile .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .u { font-size: 12px; color: var(--text-secondary); font-weight: 400; }
+.chart-title { font-size: 12px; color: var(--text-secondary); margin: 12px 0 2px; display: flex; gap: 8px; }
+svg text { fill: var(--text-secondary); font-size: 11px; }
+.axis line, .gridl { stroke: var(--grid); }
+canvas.wf { width: 100%; height: 150px; display: block; border-radius: 6px; image-rendering: pixelated; }
+.legend-ramp { height: 8px; width: 160px; border-radius: 4px; }
+.night { margin-top: 22px; }
+.night h3 { font-size: 15px; margin: 0 0 6px; }
+.note { font-size: 12px; color: var(--text-secondary); }
+.warnbox { border-left: 3px solid var(--warning); padding: 6px 10px; background: var(--surface-1); border-radius: 6px; }
+#tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0,0,0,.18); display: none; z-index: 10; white-space: nowrap; }
+table { border-collapse: collapse; font-size: 12px; width: 100%; }
+th, td { text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; }
+footer { margin-top: 26px; font-size: 12px; color: var(--text-secondary); max-width: 1100px; }
+.hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <header>
+    <div>
+      <h1>Presence dashboard</h1>
+      <div class="sub">ESP32-C5 Wi-Fi CSI &middot; Step 11 boards &middot; <span id="clock">-</span></div>
+    </div>
+    <div class="hero" id="hero" aria-live="polite">
+      <span class="dot" id="heroDot"></span>
+      <div><div class="big" id="heroText">-</div><div class="sub" id="heroSub">room, from the detector</div></div>
+    </div>
+    <div class="spacer"></div>
+    <button class="tbtn" id="themeBtn" title="light / dark">Theme</button>
+  </header>
+
+  <div id="err" class="warnbox hidden"></div>
+  <div class="boards" id="boards"></div>
+
+  <section class="night" id="nightSec">
+    <div class="row"><h3>Overnight (from the boards' flash logs)</h3>
+      <button class="tbtn" id="tblBtn">Table view</button></div>
+    <div class="note" id="nightNote"></div>
+    <div class="boards" id="nights"></div>
+  </section>
+
+  <footer>
+    <b>What this is:</b> the output of Step 08's detector on each board (motion and static-deviation
+    branches against an empty-room baseline), its raw inputs, and link health.
+    <b>What it is not:</b> no pose or skeleton, no imaging through walls, no people count, no breathing or
+    heart rate, and no verified accuracy: no session so far recorded who was in the room. Overnight shares
+    use a window the user believes was empty, with calibration on the same night.
+  </footer>
+  <div id="tip"></div>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const css = (n) => getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(n).trim();
+const SERIES = ["--series-1", "--series-2"];
+const VERDICT = {
+  present:     { label: "PEOPLE PRESENT", short: "Present",     icon: "●", color: "--series-1" },
+  empty:       { label: "EMPTY",          short: "Empty",       icon: "○", color: "--good" },
+  calibrating: { label: "CALIBRATING",    short: "Calibrating", icon: "◔", color: "--warning" },
+  unknown:     { label: "UNKNOWN",        short: "Unknown",     icon: "?",      color: "--mute" },
+  offline:     { label: "OFFLINE",        short: "Offline",     icon: "⚠", color: "--critical" },
+};
+let last = null, showTable = false;
+
+// theme toggle: OS default, then explicit
+{ const q = new URLSearchParams(location.search).get("theme"); if (q === "dark" || q === "light") document.documentElement.setAttribute("data-theme", q); }
+$("themeBtn").onclick = () => {
+  const r = document.documentElement, cur = r.getAttribute("data-theme");
+  const osDark = matchMedia("(prefers-color-scheme: dark)").matches;
+  const isDark = cur ? cur === "dark" : osDark;
+  r.setAttribute("data-theme", isDark ? "light" : "dark");
+  if (last) render(last);
+};
+$("tblBtn").onclick = () => { showTable = !showTable; $("tblBtn").textContent = showTable ? "Chart view" : "Table view"; if (last) renderNights(last); };
+
+const tip = $("tip");
+function showTip(e, html) { tip.innerHTML = html; tip.style.display = "block";
+  const x = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8);
+  tip.style.left = x + "px"; tip.style.top = (e.clientY + 14) + "px"; }
+function hideTip() { tip.style.display = "none"; }
+
+function fmtDur(s) { if (s == null) return "-"; s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return h ? `${h} h ${m} min` : m ? `${m} min ${x} s` : `${x} s`; }
+function fmtTime(t) { return new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+
+// asinh scale for sigma values that span -2 .. 300
+const ash = (v) => Math.asinh(v);
+const TICKS = [0, 20, 100];
+
+function lineChart(hist, idx, thr, color, label, name) {
+  const W = 560, H = 120, L = 34, R = 8, T = 16, B = 18;
+  const pts = hist.filter(r => r[idx] != null && r[1] === "detect");
+  const maxV = Math.max(10, ...pts.map(r => r[idx]));
+  const lo = ash(-2), hi = ash(maxV * 1.1);
+  const x = (s) => L + (W - L - R) * (1 + s / 600);
+  const y = (v) => T + (H - T - B) * (1 - (ash(v) - lo) / (hi - lo));
+  let g = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(name)} ${esc(label)}, last 10 minutes">`;
+  // presence band
+  let band = "", run = null;
+  for (const r of hist) { const on = r[1] === "detect" && r[2] === 1;
+    if (on && run === null) run = r[0];
+    if (!on && run !== null) { band += `<rect x="${x(run)}" y="${T}" width="${Math.max(1, x(r[0]) - x(run))}" height="${H - T - B}" fill="var(--band)"/>`; run = null; } }
+  if (run !== null) band += `<rect x="${x(run)}" y="${T}" width="${Math.max(1, x(0) - x(run))}" height="${H - T - B}" fill="var(--band)"/>`;
+  g += band;
+  for (const t of TICKS) if (t <= maxV * 1.1) g += `<line class="gridl" x1="${L}" x2="${W - R}" y1="${y(t)}" y2="${y(t)}"/><text x="${L - 4}" y="${y(t) + 3}" text-anchor="end">${t}</text>`;
+  for (const s of [-600, -480, -360, -240, -120, 0]) g += `<text x="${x(s)}" y="${H - 4}" text-anchor="${s === 0 ? "end" : "middle"}">${s === 0 ? "now" : (s / 60) + " min"}</text>`;
+  thr.forEach(([v, lab], j) => { g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--text-secondary)" stroke-dasharray="4 3" stroke-width="1"/><text x="${L - 4}" y="${y(v) + 3}" text-anchor="end">${v}</text><text x="${L + 4}" y="${j === 0 ? y(v) - 3 : y(v) + 11}">${lab}</text>`; });
+  if (pts.length > 1) {
+    let d = "", prev = null;
+    for (const r of pts) { const cmd = (prev !== null && r[0] - prev > 5) || prev === null ? "M" : "L";
+      d += `${cmd}${x(r[0]).toFixed(1)},${y(r[idx]).toFixed(1)}`; prev = r[0]; }
+    g += `<path d="${d}" fill="none" stroke="var(${color})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  } else {
+    g += `<text x="${(L + W) / 2}" y="${(T + H) / 2}" text-anchor="middle">no detect lines yet (calibrating or offline)</text>`;
+  }
+  g += `<line class="xh" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="var(--text-secondary)" stroke-width="1" visibility="hidden"/>`;
+  g += `<rect class="hit" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>`;
+  g += `</svg>`;
+  const wrap = document.createElement("div"); wrap.innerHTML = g;
+  const svg = wrap.firstChild, xh = svg.querySelector(".xh");
+  svg.querySelector(".hit").addEventListener("mousemove", (e) => {
+    const box = svg.getBoundingClientRect(), sx = (e.clientX - box.left) * W / box.width;
+    const s = (sx - L) / (W - L - R) * 600 - 600;
+    let best = null; for (const r of hist) if (!best || Math.abs(r[0] - s) < Math.abs(best[0] - s)) best = r;
+    if (!best) return;
+    xh.setAttribute("x1", x(best[0])); xh.setAttribute("x2", x(best[0])); xh.setAttribute("visibility", "visible");
+    const v = best[idx];
+    showTip(e, `<b>${esc(name)}</b> &middot; ${Math.round(-best[0])} s ago<br>${esc(label)}: <b>${v == null ? "-" : v.toFixed(2)}</b> &sigma;<br>state ${esc(best[1])}, ${best[2] ? "present" : "empty"}`);
+  });
+  svg.querySelector(".hit").addEventListener("mouseleave", () => { xh.setAttribute("visibility", "hidden"); hideTip(); });
+  return svg;
+}
+
+function hex2rgb(h) { h = h.replace("#", ""); return [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16)); }
+function mix(a, b, t) { return a.map((v, i) => Math.round(v + (b[i] - v) * t)); }
+function divColor(r, lo, mid, hi) { // ratio 0.7 .. 1.0 .. 1.3
+  const t = Math.max(-1, Math.min(1, (r - 1) / 0.3));
+  return t < 0 ? mix(mid, lo, -t) : mix(mid, hi, t);
+}
+
+function waterfall(wf, name) {
+  const box = document.createElement("div");
+  if (!wf || !wf.rows.length) { box.innerHTML = `<div class="note">no CSI rows yet</div>`; return box; }
+  const cv = document.createElement("canvas"); cv.className = "wf";
+  const rows = wf.rows, nb = wf.bins;
+  cv.width = rows.length; cv.height = nb;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(rows.length, nb);
+  const lo = hex2rgb(css("--div-lo")), mid = hex2rgb(css("--div-mid")), hi = hex2rgb(css("--div-hi"));
+  rows.forEach((r, i) => r[1].forEach((v, k) => { const c = divColor(v, lo, mid, hi), o = ((nb - 1 - k) * rows.length + i) * 4;
+    img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255; }));
+  ctx.putImageData(img, 0, 0);
+  cv.setAttribute("role", "img"); cv.setAttribute("aria-label", `${name} CSI amplitude waterfall, last ${rows.length} rows`);
+  cv.addEventListener("mousemove", (e) => {
+    const b = cv.getBoundingClientRect(), i = Math.floor((e.clientX - b.left) / b.width * rows.length),
+          k = nb - 1 - Math.floor((e.clientY - b.top) / b.height * nb);
+    const r = rows[Math.max(0, Math.min(rows.length - 1, i))]; if (!r) return;
+    const v = r[1][Math.max(0, Math.min(nb - 1, k))];
+    showTip(e, `<b>${esc(name)}</b> &middot; ${fmtTime(r[0])}<br>subcarrier bin ${k + 1} of ${nb}<br>amplitude vs usual: <b>&times;${v.toFixed(2)}</b>`);
+  });
+  cv.addEventListener("mouseleave", hideTip);
+  box.appendChild(cv);
+  const lg = document.createElement("div"); lg.className = "row note"; lg.style.marginTop = "4px";
+  lg.innerHTML = `<span>&times;0.7 less</span><span class="legend-ramp" style="background:linear-gradient(90deg,var(--div-lo),var(--div-mid),var(--div-hi))"></span><span>&times;1.3 more</span>
+    <span style="margin-left:auto">${rows.length} rows of ${wf.csi_len} B frames, ${nb} bins, oldest left${wf.skipped_other_len ? `, ${wf.skipped_other_len} row${wf.skipped_other_len > 1 ? "s" : ""} of other sizes hidden` : ""}</span>`;
+  box.appendChild(lg);
+  return box;
+}
+
+function tile(k, v, u) { return `<div class="tile"><div class="k">${k}</div><div class="v">${v}<span class="u"> ${u || ""}</span></div></div>`; }
+
+function renderBoards(data) {
+  const root = $("boards"); root.innerHTML = "";
+  data.boards.forEach((b, i) => {
+    const lv = b.live || {}, st = lv.state || {}, js = lv.js || {};
+    const verdict = lv.ok ? lv.verdict : "offline", V = VERDICT[verdict] || VERDICT.unknown;
+    const since = b.since && b.since.t ? fmtDur(data.now - b.since.t) : "-";
+    const card = document.createElement("div"); card.className = "card";
+    card.innerHTML = `
+      <div class="row"><h2><span class="swatch" style="background:var(${SERIES[i % 2]})"></span>${esc(b.name)}</h2>
+        <span class="pill" style="border-color:var(${V.color})"><span style="color:var(${V.color})">${V.icon}</span>${V.short}</span>
+        <span class="note">for ${since}${lv.why ? " &middot; " + esc(lv.why) : ""}</span>
+        <span class="pill" title="${esc(lv.quality_why || "packet rate and frame flags normal")}" style="border-color:var(${lv.quality === "ok" ? "--good" : lv.quality === "degraded" ? "--warning" : "--critical"})">signal ${esc(lv.quality || "-")}</span>
+        <span class="spacer"></span><span class="note">${lv.recording ? "&#9679; recording " + esc(lv.session || "") : "not recording"}</span></div>
+      ${lv.ok ? "" : `<div class="note" style="margin-top:6px">lab_server ${esc(b.url)}: ${esc(lv.err || "")}</div>`}
+      <div class="tiles">
+        ${tile("motion", js.motion_sd != null ? js.motion_sd.toFixed(1) : "-", "&sigma;")}
+        ${tile("deviation", js.dev_sd != null ? js.dev_sd.toFixed(1) : "-", "&sigma;")}
+        ${tile("CSI rate", st.rate != null ? st.rate.toFixed(0) : "-", "/s")}
+        ${tile("RSSI", st.rssi != null ? st.rssi : "-", "dBm")}
+        ${tile("stream drops", st.drops != null ? st.drops : "-", "")}
+        ${tile("baseline", js.nsub != null ? js.nsub : "-", "subcarriers")}
+        ${tile("uptime", js.t_ms != null ? fmtDur(js.t_ms / 1000) : "-", "")}
+        ${tile("occupied (5 min)", b.occ5 == null ? "-" : (b.occ5 >= 0.5 ? "yes" : "no"), b.occ5 == null ? "warming up" : Math.round(b.occ5 * 100) + "% present")}
+      </div>`;
+    card.insertAdjacentHTML("beforeend", `<div class="chart-title"><span>Motion (&sigma; from empty room, asinh scale)</span><span class="spacer"></span><span>shaded = present</span></div>`);
+    card.appendChild(lineChart(b.hist, 3, [[data.thresholds.motion, "trigger"], [data.thresholds.release, "release"]], SERIES[i % 2], "motion", b.name));
+    card.insertAdjacentHTML("beforeend", `<div class="chart-title"><span>Static deviation (&sigma;; present after ${data.thresholds.static_sustain_s} s above ${data.thresholds.static})</span></div>`);
+    card.appendChild(lineChart(b.hist, 4, [[data.thresholds.static, "static threshold"]], SERIES[i % 2], "deviation", b.name));
+    card.insertAdjacentHTML("beforeend", `<div class="chart-title"><span>CSI waterfall, last 2 min (each row / its median / the window's per-bin mean)</span></div>`);
+    card.appendChild(waterfall(b.waterfall, b.name));
+    root.appendChild(card);
+  });
+}
+
+function nightChart(n, i, name, win) {
+  const W = 560, H = 150, L = 34, R = 8, T = 14, B = 30;
+  const hs = n.hours; if (!hs.length) return document.createTextNode("no data");
+  const bw = (W - L - R) / hs.length, maxP = Math.max(0.2, ...hs.map(h => h.present_share || 0));
+  const y = (v) => T + (H - T - B) * (1 - v / maxP);
+  let g = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(name)} hourly share of present lines">`;
+  for (const t of [0, 0.25, 0.5, 0.75, 1]) if (t <= maxP + 1e-9) g += `<line class="gridl" x1="${L}" x2="${W - R}" y1="${y(t)}" y2="${y(t)}"/><text x="${L - 4}" y="${y(t) + 3}" text-anchor="end">${Math.round(t * 100)}%</text>`;
+  hs.forEach((h, k) => { const x0 = L + k * bw + 1, w = Math.max(1, bw - 2), hr = new Date(h.t * 1000).getHours();
+    if (h.no_log) {
+      g += `<rect x="${x0 + 0.5}" y="${T + 0.5}" width="${w - 1}" height="${H - T - B - 1}" fill="none" stroke="var(--critical)" stroke-dasharray="3 3" data-k="${k}"/>`;
+      if (k === 0 || !hs[k - 1].no_log) {          // one label per run of off-hours
+        let e = k; while (e + 1 < hs.length && hs[e + 1].no_log) e++;
+        const cx = L + ((k + e + 1) / 2) * bw, hrs = e - k + 1;
+        g += `<text x="${cx}" y="${T + (H - T - B) / 2}" text-anchor="middle" style="fill:var(--critical);font-weight:600">board off ${hrs} h</text>`;
+      }
+    }
+    else if (h.present_share == null) g += `<rect x="${x0}" y="${T}" width="${w}" height="${H - T - B}" fill="var(--grid)" data-k="${k}"/>`;
+    else { const yy = y(h.present_share), hh = Math.max(1, H - B - yy);
+      g += `<path d="M${x0},${H - B}V${yy + Math.min(4, hh)}q0,-4 4,-4h${w - 8}q4,0 4,4V${H - B}Z" fill="var(${SERIES[i % 2]})" data-k="${k}"/>`; }
+    if (hr % 2 === 0) g += `<text x="${x0 + w / 2}" y="${H - 16}" text-anchor="middle">${String(hr).padStart(2, "0")}</text>`;
+  });
+  g += `<text x="${L}" y="${H - 3}">hour of day; grey = not detecting (countdown or calibration); dashed "off" = no log</text></svg>`;
+  const wrap = document.createElement("div"); wrap.innerHTML = g;
+  wrap.querySelectorAll("[data-k]").forEach(el => {
+    el.addEventListener("mousemove", (e) => { const h = hs[+el.dataset.k];
+      showTip(e, `<b>${esc(name)}</b> &middot; ${esc(h.hour)}<br>${h.no_log ? "<b>no log: board off or unpowered</b>" : h.present_share == null ? "not detecting" : `present in <b>${(h.present_share * 100).toFixed(1)}%</b> of ${h.detect_lines} detect lines`}`); });
+    el.addEventListener("mouseleave", hideTip); });
+  return wrap;
+}
+
+function renderNights(data) {
+  const withN = data.boards.filter(b => b.night);
+  $("nightSec").classList.toggle("hidden", !withN.length);
+  if (!withN.length) return;
+  $("nightNote").innerHTML = data.empty_window
+    ? `Share of detect lines saying "present" in ${esc(data.empty_window)}, a window the user believes was empty. One night, calibrated the same night: <b>not an accuracy</b>.`
+    : "Hourly share of detect lines saying present.";
+  const root = $("nights"); root.innerHTML = "";
+  data.boards.forEach((b, i) => {
+    const n = b.night; if (!n) return;
+    const card = document.createElement("div"); card.className = "card";
+    const cal = n.events.filter(e => e.state === "detect").map(e => `${fmtTime(e.t)} (nsub ${e.nsub})`).join(", ") || "none";
+    card.innerHTML = `<div class="row"><h2><span class="swatch" style="background:var(${SERIES[i % 2]})"></span>${esc(b.name)}</h2>
+      <span class="spacer"></span>${data.empty_window ? `<span class="pill">${n.window_present_share == null ? "-" : (n.window_present_share * 100).toFixed(1) + "%"} present in ${esc(data.empty_window)}</span>` : ""}</div>
+      <div class="note" style="margin:6px 0">log ${n.first_t ? new Date(n.first_t * 1000).toLocaleString() : "-"} to ${n.last_t ? new Date(n.last_t * 1000).toLocaleString() : "-"} &middot; detecting from: ${esc(cal)}</div>`;
+    if (n.shadow) {
+      let t = `<div class="chart-title"><span>If the motion trigger needed N packets in a row (shadow decisions, log only)</span></div><table><thead><tr><th>N</th><th>present in ${esc(data.empty_window || "window")}</th><th>present outside it</th></tr></thead><tbody>`;
+      for (const r of n.shadow) t += `<tr><td>${r.n}${r.n === 1 ? " (live rule)" : ""}</td><td>${r.in_window == null ? "-" : (r.in_window * 100).toFixed(1) + "%"}</td><td>${r.outside == null ? "-" : (r.outside * 100).toFixed(1) + "%"}</td></tr>`;
+      card.insertAdjacentHTML("beforeend", t + "</tbody></table>");
+    }
+    if (showTable) {
+      let t = `<table><thead><tr><th>hour</th><th>detecting</th><th>present</th><th>detect lines</th></tr></thead><tbody>`;
+      for (const h of n.hours) t += h.no_log ? `<tr><td>${esc(h.hour)}</td><td colspan="3">no log (board off)</td></tr>` : `<tr><td>${esc(h.hour)}</td><td>${(h.detect_share * 100).toFixed(0)}%</td><td>${h.present_share == null ? "-" : (h.present_share * 100).toFixed(1) + "%"}</td><td>${h.detect_lines}</td></tr>`;
+      card.insertAdjacentHTML("beforeend", t + "</tbody></table>");
+    } else card.appendChild(nightChart(n, i, b.name, data.empty_window));
+    root.appendChild(card);
+  });
+}
+
+function render(data) {
+  last = data;
+  $("clock").textContent = new Date(data.now * 1000).toLocaleString();
+  const V = VERDICT[data.room] || VERDICT.unknown;
+  $("heroDot").style.background = `var(${V.color})`;
+  $("heroText").textContent = V.label;
+  const n = data.boards.length, live = data.boards.filter(b => b.live && b.live.ok).length;
+  $("heroSub").textContent = `room, from the detector on ${live} of ${n} board${n > 1 ? "s" : ""}` +
+    (data.room_occ ? ` · occupancy (5 min): ${data.room_occ}` : "");
+  renderBoards(data);
+  renderNights(data);
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/all", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+    $("err").classList.add("hidden");
+  } catch (e) {
+    $("err").textContent = "dashboard server not reachable: " + e.message;
+    $("err").classList.remove("hidden");
+  }
+}
+poll(); setInterval(poll, 1000);
+</script>
+</body>
+</html>

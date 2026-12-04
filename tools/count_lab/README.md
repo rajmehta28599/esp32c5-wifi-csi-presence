@@ -5,9 +5,11 @@ the room taps how many people are there, how many are walking and which
 seats are taken. The recordings plus labels are the training data for a
 people-count model.
 
-**Status:** tested only against `fake_board.py` (synthetic data) on one
-Ubuntu PC, 2026-11-16. It has never run against a real C5, and no count
-accuracy has been measured. One C5 link can learn a rough count, not exact
+**Status (2026-12-01):** recorded from two real C5 boards on an office AP
+since 2026-11-20 (docs/TESTING.md §5.1); since 2026-11-30 the boards can also
+keep a night in their own flash (`flog_export.py`, DECISIONS D-179). No
+labelled session has been recorded yet, so no presence or count accuracy has
+been measured. One C5 link can learn a rough count, not exact
 seats. Seat clicks are kept for when more nodes are added.
 
 ## Files
@@ -22,7 +24,11 @@ seats. Seat clicks are kept for when more nodes are added.
 | `js11_to_log.py` | writes a session's JS11 detect lines and labels as a log for `tools/session_score.py` (presence scoring, below) |
 | `range_map.py` | a measured disturbance map from a walk-test session: how much the CSI moved while one person moved at each spot (below) |
 | `range_dashboard.py` + `range_dashboard.html` | one page for every board: placement, each link's model zone, each board's live `dist`, and every board's measured map (below) |
-| `test_count_lab.py` | host tests: `python3 -m unittest tools/count_lab/test_count_lab.py -v` |
+| `flog_export.py` | a Step 11 flash-log dump (`esptool read-flash 0x210000 0x5F0000`, CONFIG_CSI_FLASH_LOG, DECISIONS D-179) to a session folder: JS11 rebuilt exactly, sparse CS11 frames, `--empty-window` for ASSUMED empty labels |
+| `presence_dashboard.py` + `presence_dashboard.html` | one page for every board (`127.0.0.1:8830`): room verdict, per-board status, motion/deviation timelines, CSI waterfall, overnight shares from `flog_export.py` sessions incl. the D-180 shadow debounce table. Detector output, **not an accuracy** |
+| `flog_fetch.py` | downloads a board's flash log over Wi-Fi (`--board-mac MAC OUT.bin`, then `flog_export.py`); needs a firmware built with `CSI_FLASH_LOG_DL_KEY` and the same key in `~/.config/esp32c5_csi/flog.key`, mode 600 (DECISIONS D-182). Not encrypted on the network; don't run it while a board calibrates |
+| `shadow_report.py` | per-N report from shadow-debounce logs (D-180): bit-0 self-check, blips in an assumed-empty window, onset delay and missed episodes outside it; says which nights it scored and when the newest is missing. Not an accuracy |
+| `test_count_lab.py` | host tests: `python3 -m unittest tools/count_lab/test_count_lab.py -v` (84 on 2026-12-04) |
 
 Python 3 with numpy only.
 

@@ -28,7 +28,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IDF_VER_DEFAULT="v6.1"
+IDF_VER_DEFAULT="v6.1.1"
 ESP_ROOT="$HOME/.espressif"
 EIM_JSON="$ESP_ROOT/tools/eim_idf.json"
 BUILD_ROOT="$HOME/esp-build"
@@ -93,10 +93,27 @@ seed_sdkconfig() {   # $1 = project dir
     fi
 }
 
+# Delete a project's build output but keep its sdkconfig (Wi-Fi credentials
+# and board settings live only there) and, for the root project, the step
+# folders nested inside its build folder.
+clear_build() {      # $1 = project dir
+    local b="${BUILD_ROOT:?}$1"
+    [ -d "$b" ] || return 0
+    find "$b" -mindepth 1 -maxdepth 1 ! -name 'sdkconfig*' ! -name 'step[0-9]*' \
+        -exec rm -rf {} +
+}
+
 run_idf() {          # $1 = project dir, rest = idf.py args
     local p="$1"; shift
     seed_sdkconfig "$p"
     activate
+    # idf.py refuses a build folder configured by another ESP-IDF and
+    # suggests fullclean, which would delete the sdkconfig in it as well.
+    local cache="$BUILD_ROOT$p/CMakeCache.txt"
+    if [ -f "$cache" ] && [ -n "${IDF_PATH:-}" ] && ! grep -qF "$IDF_PATH/" "$cache"; then
+        echo "note: build folder was made by another ESP-IDF; clearing it (sdkconfig kept)"
+        clear_build "$p"
+    fi
     # Step 09's esp_csi_gain_ctrl ships prebuilt libs per IDF version and
     # has none for 6.1 (2026-10-12: ninja "libesp_csi_gain_ctrl.a ...
     # missing"); a build also rewrites the shared dependencies.lock that
@@ -200,7 +217,9 @@ case "$sub" in
     menuconfig) run_idf "$(proj_dir "${1:-}")" menuconfig ;;
     clean)      p="$(proj_dir "${1:-}")"
                 # The Windows sdkconfig in <P> is the seed and stays untouched.
-                rm -rf "${BUILD_ROOT:?}$p"
+                # Not rm -rf of the folder: the root project's build folder
+                # holds every step's build folder and sdkconfig.
+                clear_build "$p"; rm -f "${BUILD_ROOT:?}$p"/sdkconfig*
                 run_idf "$p" build ;;
     # Resolve the port in its own statement so a missing board stops here
     # (a failing $(...) inside an argument list would not trip set -e).
