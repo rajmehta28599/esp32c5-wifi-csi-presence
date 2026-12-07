@@ -50,6 +50,10 @@ import flog_fetch  # noqa: E402
 import presence_dashboard  # noqa: E402
 import shadow_report  # noqa: E402
 import board_ctl  # noqa: E402
+import ref_ld2410  # noqa: E402
+import ref_score  # noqa: E402
+import central_map  # noqa: E402
+import walk_test  # noqa: E402
 
 HDR = struct.Struct("<4sBBHIQbbBB6sBB")
 AP_MAC = bytes.fromhex("aabbccddeeff")
@@ -687,6 +691,78 @@ class TestLabServer(TmpDirCase):
     def _events(self):
         s = self.lab.session
         return read_jsonl(os.path.join(s["dir"], "labels.jsonl"))
+
+    def test_motion_history_for_the_pir_view(self):
+        lab = self.lab
+        with lab.lock:
+            lab._mhist_add_locked(100.0, {"state": "detect", "motion_sd": 1.0, "m_max": 7.5})
+            lab._mhist_add_locked(100.5, {"state": "detect", "motion_sd": 2.0})   # no m_max
+            lab._mhist_add_locked(101.0, {"state": "leave-room", "motion_sd": 9.0})  # not detect
+            lab._mhist_add_locked(101.5, {"state": "detect", "m_max": None, "motion_sd": None})
+        self.assertEqual(list(lab.mhist), [(100.0, 7.5, 0), (100.5, 2.0, 0)])
+        with lab.lock:
+            lab._mhist_add_locked(116.0, {"state": "detect", "m_max": 0.5})
+        self.assertEqual(list(lab.mhist), [(116.0, 0.5, 0)])   # older than 15 s dropped
+        t = time.time()
+        with lab.lock:
+            lab._mhist_add_locked(t, {"state": "detect", "m_max": 6.0, "present": 1})
+        self.assertEqual(lab.make_snapshot()["m_hist"], [[round(t, 3), 6.0, 1]])
+
+    def test_amp3d_rows_one_size_rate_limited_incremental(self):
+        lab = self.lab
+        t0 = time.time()
+        with lab.lock:
+            for k in range(30):                       # 50/s for 0.6 s -> <= 10/s kept
+                lab._dist_add_locked(t0 + k * 0.02, 490, np.full(245, float(k), np.float32))
+            lab._dist_add_locked(t0 + 0.65, 212, np.ones(106, np.float32))   # other size
+        r = lab.amp3d_rows(now=t0 + 0.7)
+        self.assertEqual((r["len"], r["nsub"]), (490, 245))
+        ts = [row[0] for row in r["rows"]]
+        self.assertTrue(all(b - a >= 0.1 - 1e-6 for a, b in zip(ts, ts[1:])))
+        self.assertEqual(len(ts), 6)
+        r2 = lab.amp3d_rows(since=ts[2], now=t0 + 0.7)   # only newer rows
+        self.assertEqual([row[0] for row in r2["rows"]], ts[3:])
+        self.assertEqual(lab.amp3d_rows(now=t0 + 30.0)["rows"], [])   # older than 20 s
+
+    def test_spectrum_finds_a_1hz_movement(self):
+        lab = self.lab
+        t0 = time.time() - 20
+        rng = np.random.default_rng(1)
+        base = rng.uniform(20, 60, 245).astype(np.float32)
+        base[:6] = 0                                    # guard tones stay out
+        with lab.lock:
+            for k in range(20 * 50):                    # 20 s at 50 frames/s
+                t = t0 + k / 50.0
+                a = base * (1 + 0.05 * np.sin(2 * np.pi * 1.0 * t)) + rng.normal(0, 0.2, 245)
+                lab._dist_add_locked(t, 490, np.clip(a, 0, None).astype(np.float32))
+        sp = lab.spectrum(now=t0 + 20)
+        P = np.array(sp["p"]).mean(axis=0)
+        f = np.array(sp["f"])
+        self.assertAlmostEqual(float(f[int(np.argmax(P[1:])) + 1]), 1.0, delta=0.8)
+        self.assertGreater(P[(f > 0.5) & (f < 1.6)].max() - np.median(P[f > 10]), 15)
+        self.assertAlmostEqual(sp["dom_hz"], 1.0, delta=0.21)                # dominant movement frequency
+        self.assertGreater(sp["dom_db"], 6)
+        self.assertEqual(lab.spectrum(now=t0 + 100)["p"], [])          # nothing in the last 30 s
+
+    def _feed(self, mod, secs=20):
+        lab = self.lab
+        t0 = time.time() - secs
+        rng = np.random.default_rng(1)
+        base = rng.uniform(20, 60, 245)
+        base[:6] = 0
+        with lab.lock:
+            for k in range(int(secs * 50)):
+                t = t0 + k / 50.0
+                a = base * (1 + mod(t, k)) + rng.normal(0, 0.2, 245)
+                lab._dist_add_locked(t, 490, np.clip(a, 0, None).astype(np.float32))
+        return lab.spectrum(now=t0 + secs)
+
+    def test_dominant_frequency_3hz_and_no_false_peak_from_drift(self):
+        self.assertAlmostEqual(self._feed(lambda t, k: 0.05 * np.sin(2 * np.pi * 3.0 * t))["dom_hz"], 3.0, delta=0.21)
+
+    def test_drift_or_noise_alone_gives_no_movement_frequency(self):
+        self.assertIsNone(self._feed(lambda t, k: 0.05 * k / 1000.0)["dom_hz"])   # slow drift
+        self.assertIsNone(self._feed(lambda t, k: 0.0)["dom_hz"])                 # noise only
 
     def test_live_dist_one_frame_size_only(self):
         rng = np.random.default_rng(3)
@@ -1418,6 +1494,59 @@ class TestRangeDashboard(TmpDirCase):
             [("board 1", self.B1), ("board 2", self.B2)], self.cfg,
             maps or {}, fetch=self.labs)
 
+    def test_motion_peaks_for_the_live_field(self):
+        d = self._dash()
+        self.labs.states[self.B1]["m_hist"] = [[99.0, 0.5], [99.5, 12.0], [100.0, 1.0]]
+        d.poll_once(now=100.0)
+        self.labs.states[self.B1]["m_hist"] = [[99.5, 12.0], [100.0, 1.0], [100.5, 0.8]]
+        d.poll_once(now=100.6)
+        b1, b2 = d.view(now=100.6)["boards"]
+        self.assertEqual(len(b1["motion_hist"]), 4)            # repeats counted once
+        self.assertEqual(b1["motion_now"], 12.0)               # max of the last 2 s
+        self.assertEqual((b2["motion_hist"], b2["motion_now"]), ([], None))  # no m_hist
+        self.assertEqual(d.view(now=102.4)["boards"][0]["motion_now"], 0.8)
+        self.assertIsNone(d.view(now=102.6)["boards"][0]["motion_now"])   # nothing in 2 s
+        self.labs.down.add(self.B1)                            # a down board shows no motion
+        d.poll_once(now=101.0)
+        self.assertIsNone(d.view(now=101.0)["boards"][0]["motion_now"])
+
+    def test_frequency_from_the_boards_channel(self):
+        d = self._dash()
+        self.assertIsNone(d.live_freq())
+        d.live[d.boards[0]["name"]] = {"ok": True, "err": None, "state": {"channel": 36}}
+        self.assertEqual(d.live_freq(), 5180.0)
+        d.live[d.boards[0]["name"]] = {"ok": True, "err": None, "state": {"channel": 6}}
+        self.assertEqual(d.live_freq(), 2437.0)
+        self.assertEqual(d.view()["freq_mhz"], 2437.0)
+
+    def test_room_is_validated_and_saved(self):
+        d = self._dash()
+        room = {"items": [{"type": "wall", "x": 1, "z": 0.06, "w": 2, "d": 0.12, "h": 2.7, "rot": 0, "label": ""},
+                          {"type": "table", "x": 2, "z": 1.5, "w": 1.4, "d": 0.7, "h": 0.75, "rot": 90, "label": "desk 1"}]}
+        self.assertEqual(len(d.set_room(room)["items"]), 2)
+        d2 = self._dash()                               # same config file: kept
+        self.assertEqual(d2.room()["items"][1]["label"], "desk 1")
+        for bad in ({"items": [{"type": "rocket"}]}, {"items": [{"type": "chair", "h": 99}]},
+                    {"items": [{"type": "chair", "label": "x" * 41}]}, {"nope": 1},
+                    {"items": [{"type": "chair", "x": float("nan")}]}):
+            with self.assertRaises(ValueError):
+                d.set_room(bad)
+        self.assertEqual(len(d.room()["items"]), 2)     # a refused room changes nothing
+        full = {"items": room["items"], "size": {"W": 7.2, "D": 5.1, "H": 2.7},
+                "devices": {"ap": {"x": 1, "y": 2.3, "z": 0.4, "yaw": 0}, "boards": [{"x": 6, "y": 0.9, "z": 4, "yaw": -90}, None]},
+                "candidates": [{"x": 3, "y": 1.0, "z": 4.8, "yaw": 0, "label": "socket by the window"}]}
+        d.set_room(full)
+        r = self._dash().room()                          # reloaded from the config file
+        self.assertEqual(r["size"]["W"], 7.2)
+        self.assertEqual(r["devices"]["boards"][0]["yaw"], -90.0)
+        self.assertIsNone(r["devices"]["boards"][1])
+        self.assertEqual(r["candidates"][0]["label"], "socket by the window")
+        for bad in ({"items": [], "size": {"W": 0.5, "D": 3, "H": 2.5}},
+                    {"items": [], "devices": {"ap": {"x": 1, "y": 9, "z": 1}}},
+                    {"items": [], "candidates": [{"x": 1, "z": 1, "label": "y" * 41}]}):
+            with self.assertRaises(ValueError):
+                d.set_room(bad)
+
     def test_poll_quiet_level_ratio_and_a_down_board(self):
         d = self._dash()
         for i in range(70):
@@ -1438,6 +1567,19 @@ class TestRangeDashboard(TmpDirCase):
         self.assertTrue(d.view(now=1071.0)["boards"][0]["ok"])
         # quiet level needs QUIET_MIN_N samples
         self.assertIsNone(self._dash().view()["boards"][0]["quiet"])
+
+    def test_old_data_is_not_shown_as_live(self):
+        d = self._dash()
+        for age, ok, word in ((0.1, True, None), (16751.4, False, "for 4.7 h"), (600.0, False, "for 10 min"),
+                              (30.0, False, "for 30 s"), (None, False, "yet")):
+            self.labs.states[self.B1]["last_pkt_age"] = age
+            d.poll_once(now=1.0)
+            b1 = d.view(now=1.0)["boards"][0]
+            self.assertEqual(b1["ok"], ok)
+            if not ok:
+                self.assertIn(word, b1["err"])
+                self.assertEqual(b1["state"], {})
+                self.assertIsNone(b1["ratio"])
 
     def test_history_window(self):
         d = self._dash()
@@ -1537,6 +1679,27 @@ def flog_detect(t_ms, present, motion, dev, level=10, rssi=-45, nsub=229, rate=3
 
 def flog_state(t_ms, name, rem):
     return flog_rec(2, struct.pack("<IiB", t_ms, rem, len(name)) + name.encode())
+
+
+def flog_d3_payload(t_ms, present, motion=0.0, sh=None, nsub=241, level=0, mr=1.0, pq=0):
+    """type 6 payload (after the type byte); sh defaults to the live bit"""
+    sh = present if sh is None else sh
+    return (struct.pack("<IBhbHfff", t_ms, present, level, -45, nsub, motion, 0.0, 50.0)
+            + struct.pack("<fB", 1.0, sh) + struct.pack("<HHHHfBBBH", 25, 0, 0, 0, mr, pq, 4, 11, 1514))
+
+
+def flog_detect4(t_ms, present, ra, ra_l=0.0, ra_s=1.0, motion=0.0, nsub=241):
+    return flog_rec(7, flog_d3_payload(t_ms, present, motion, nsub=nsub) + struct.pack("<ffB", ra_l, ra_s, ra))
+
+
+def flog_base(t_ms, source=1, ok=1, nsub=245, nsel=241, ch=6, rate=50.1, m=(0.7621, 0.0314, 0.1676, 0.0353),
+              rssi=-44, nf=-96):
+    return flog_rec(8, struct.pack("<IBBHHBfffffbb", t_ms, source, ok, nsub, nsel, ch, rate, *m, rssi, nf))
+
+
+def flog_ranch(t_ms, end, kind, flags, n, level, scale, r_mad=1.1, r_med=0.3, ra_l=0.0, ra_s=1.0):
+    return flog_rec(9, struct.pack("<IIBBBffffff", t_ms, end, kind, flags, n, level, scale, r_mad, r_med,
+                                   ra_l, ra_s))
 
 
 def flog_sector(seq, boot, t_us, unix_us, recs, fw="3caf978-dirty 5e8171c9", lost=0):
@@ -1639,6 +1802,64 @@ class TestFlogExport(TmpDirCase):
         self.assertLess(len(worst), 512)
         self.assertLess(len(flog_export.detect2_json(4294967295, 1, 999, -128, 65535, big, big,
                                                      big, "x" * 25, big, 255)), 384)
+
+    def test_detect4_base_ranch_records(self):
+        # D-184 (2026-12-07): types 7, 8, 9
+        u = int(self.T0 * 1e6)
+        recs = [flog_base(1000, source=0, rssi=127, nf=127),
+                flog_detect4(2000, 1, 0b101, 2.31, 1.53, motion=6.5),
+                flog_ranch(2500, 1796250600, 0, 0x13, 30, 2.3, 1.5),
+                flog_ranch(2600, 1796250600, 1, 0x0F, 6, 2.31, 1.53, ra_l=2.31, ra_s=1.53),
+                flog_ranch(2700, 1796260000, 2, 0x02, 0, 0.0, 0.0),
+                flog_base(3000)]
+        out, err = self._export(self._dump([flog_sector(1, 9, 0, u, recs, fw="63ab345-dirty af6b9fa4")]))
+        self.assertEqual(err, "")
+        with open(os.path.join(out, "csi.bin"), "rb") as f:
+            raw = f.read()
+        # the live line's printf format: the D-181 line, then the three keys
+        self.assertIn(b'"pk_rate":11,"pk_len":1514,"ra_L":2.31,"ra_S":1.53,"ra":5}', raw)
+        js = [p for _, k, _, p in csi_record.iter_records(out) if k == "JS11"]
+        self.assertEqual([p["state"] for p in js], ["base", "detect", "ranch", "ranch", "ranch", "base"])
+        b0, d, blk, anc, rst, b1 = js
+        self.assertEqual((b0["source"], b0["ok"], b0["rssi_cal"], b0["nf_cal"]), (0, 1, None, None))
+        self.assertEqual((b1["source"], b1["n_selected"], b1["nsub"], b1["channel"]), (1, 241, 245, 6))
+        self.assertEqual((b1["m_mean"], b1["m_std"], b1["d_mean"], b1["d_std"]), (0.7621, 0.0314, 0.1676, 0.0353))
+        self.assertEqual((b1["rssi_cal"], b1["nf_cal"], b1["rate_hz"]), (-44, -96, 50.1))
+        self.assertNotIn("present", b1)              # not a detect line
+        self.assertEqual((d["ra"], d["ra_L"], d["ra_S"], d["present"]), (5, 2.31, 1.53, 1))
+        self.assertEqual((blk["kind"], blk["quiet"], blk["in_window"], blk["kept"], blk["n"]),
+                         ("block", True, True, True, 30))
+        self.assertEqual((anc["kind"], anc["stale"], anc["applied"], anc["level"], anc["ra_L"]),
+                         ("anchor", True, True, 2.31, 2.31))
+        self.assertEqual(anc["block_end"], 1796250600)
+        self.assertEqual((rst["kind"], rst["cause"], rst["ra_L"], rst["ra_S"]), ("reset", ["nsub"], 0.0, 1.0))
+        meta = csi_record.load_meta(out)
+        self.assertEqual(meta["source"]["records"],
+                         {"detect": 1, "state": 0, "cs11": 0, "boot": 0, "base": 2, "ranch": 3})
+        # worst type 7 line: the type 6 worst case + L, S at their clip limits
+        big = -3.4028234663852886e38
+        worst = flog_export.detect4_json(4294967295, 1, 999, -128, 65535, big, big, big,
+                                         "x" * 16 + " ffffffff", big, 255, 65535, 65535, 65535,
+                                         65535, big, 255, 255, 31, 16383, -4.0, 0.5, 7)
+        self.assertEqual(len(worst), 529)       # main.c json_emit's buffer: 640 since D-184
+        self.assertLess(len(worst), 640)
+
+    def test_old_types_export_as_before_and_unknown_types_are_reported(self):
+        # a log of types 1-6 gets no new key anywhere (meta.json included)
+        u = int(self.T0 * 1e6)
+        old = [flog_detect(1000, 0, 0.5, 0.25), flog_rec(6, flog_d3_payload(1500, 0)), flog_state(2000, "no_csi", -1)]
+        out, err = self._export(self._dump([flog_sector(1, 3, 0, u, old)]))
+        self.assertEqual(err, "")
+        self.assertEqual(csi_record.load_meta(out)["source"]["records"],
+                         {"detect": 2, "state": 1, "cs11": 0, "boot": 0})
+        with open(os.path.join(out, "csi.bin"), "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"ra_L", raw)
+        self.assertIn(b'"pk_len":1514}', raw)
+        # a record type this exporter does not know is counted and named
+        out, err = self._export(self._dump([flog_sector(1, 3, 0, u, old + [flog_rec(42, b"xyz")])]))
+        self.assertIn("1 record(s) of a type this exporter does not know", err)
+        self.assertEqual(csi_record.load_meta(out)["source"]["records"]["unknown"], 1)
 
     def test_crc_reject_and_erased(self):
         A = 1
@@ -1789,6 +2010,11 @@ class FakeCtlBoard:
         elif w[0] == "cal":
             self.st.update(cal_at=int(w[1]), cal_until=int(w[2]))
             c.sendall(b'OK {"cal_at":%d,"cal_until":%d}\n' % (int(w[1]), int(w[2])))
+        elif w[0] == "led":
+            if getattr(self, "has_led", False):
+                c.sendall(b"OK {}\n")
+            else:
+                c.sendall(b"ERR unknown command\n")
         elif w[0] == "fw":
             c.sendall(b"READY\n")
             self.wire = f.read(int(w[1]))
@@ -1847,6 +2073,21 @@ class TestBoardCtl(TmpDirCase):
             f.write(data)
         return self._run(board, "upload", path, "--settle", "0", "--wait", "1", *extra)
 
+    def test_identify_flashes_the_board_number(self):
+        F = board_ctl.flashes_for
+        self.assertEqual((F("b1", 0), F("b2", 1), F("lab", 2), F("127.0.0.1", 0)), (1, 2, 3, 1))
+        b = self._board(self.KEY, 0xAB)
+        rc, out = self._run(b, "identify", "--seconds", "5")
+        self.assertEqual(rc, 1)                              # old firmware
+        self.assertIn("needs the D-186 image", out)
+        b.has_led = True
+        rc, out = self._run(b, "identify", "--seconds", "5")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(b.bodies[-1], "led 1 5")
+        self.assertIn("flashing WHITE 1 time", out)
+        rc, out = self._run(b, "identify", "--off")
+        self.assertEqual((rc, b.bodies[-1]), (0, "led 0 20"))
+
     def test_upload_is_encrypted_checked_and_confirmed(self):
         b, img = self._board(self.KEY, "11" * 32), self._image()
         rc, text = self._upload(b, img)
@@ -1893,6 +2134,27 @@ class TestBoardCtl(TmpDirCase):
         self.assertEqual(self._run(b, "calibrate", "--at", "25:00")[0], 1)
         b.st.update(cal_result="missed", cal_last=1796000000)
         self.assertIn("WAS MISSED", self._run(b, "status")[1])
+
+    def test_status_prints_baseline_and_reanchor(self):
+        # D-184 keys; a board on older firmware does not send them
+        b = self._board(self.KEY, "11" * 32)
+        text = self._run(b, "status")[1]
+        self.assertIn("not reported by this firmware (before D-184)", text)
+        b.st.update(base_m_mean=0.7621, base_m_std=0.0314, base_d_mean=0.1676, base_d_std=0.0353,
+                    base_nsel=240, ra_L=2.31, ra_S=1.53, ra_t=int(time.time()) - 3600)
+        text = self._run(b, "status")[1]
+        self.assertIn("baseline M 0.7621 +/- 0.0314, D 0.1676 +/- 0.0353, 240 subcarriers", text)
+        self.assertIn("re-anchor shadow L +2.31 S 1.53 (log only; last anchor ", text)
+        b.st.update(base_m_mean=None, base_m_std=None, base_d_mean=None, base_d_std=None, base_nsel=None,
+                    ra_L=None, ra_S=None, ra_t=None)
+        self.assertIn("baseline: none yet; re-anchor shadow off", self._run(b, "status")[1])
+        b.st.update(base_m_mean=0.7, base_m_std=0.03, base_d_mean=0.2, base_d_std=0.1, base_nsel=8,
+                    ra_L=0.0, ra_S=1.0, ra_t=0)
+        self.assertIn("L +0.00 S 1.00 (log only; last anchor none yet)", self._run(b, "status")[1])
+        # during a calibration the board reports its previous baseline, whole
+        b.st.update(busy=1)
+        self.assertIn("baseline (the previous one: calibrating now) M 0.7000 +/- 0.0300",
+                      self._run(b, "status")[1])
 
 
 class TestFlogFetch(TmpDirCase):
@@ -2037,6 +2299,48 @@ class TestPresenceDashboard(TmpDirCase):
         self.assertFalse(v["boards"][1]["live"]["ok"])
         self.assertEqual(v["boards"][1]["since"]["verdict"], "offline")
         self.assertEqual(v["room"], "unknown")
+
+    def test_pir_view(self):
+        d = self._dash()
+        st1, st2 = self.labs.states[self.B1], self.labs.states[self.B2]
+        st1["m_hist"] = [[99.0, 0.4], [99.5, 6.2], [100.0, 1.0]]   # one line over 5 sigma
+        st2["m_hist"] = [[99.5, 0.3], [100.0, 0.2]]
+        d.poll_once(now=100.2)
+        # the next poll repeats most lines: each is counted once
+        st1["m_hist"] = [[99.5, 6.2], [100.0, 1.0], [100.5, 0.9]]
+        d.poll_once(now=100.7)
+        v = d.pir_view(now=100.7)
+        b1, b2 = v["boards"]
+        self.assertTrue(b1["motion"])
+        self.assertEqual(b1["events"], [-1.2])
+        self.assertEqual(b1["lines"], 4)
+        self.assertEqual(b1["peak_5s"], 6.2)
+        self.assertFalse(b2["motion"])
+        self.assertEqual(v["room"], "motion")
+        # 5 s hold: still "motion" at 104.4, not at 104.6
+        self.assertTrue(d.pir_view(now=104.4)["boards"][0]["motion"])
+        v = d.pir_view(now=104.6)
+        self.assertFalse(v["boards"][0]["motion"])
+        self.assertEqual(v["room"], "still")
+        # a stale board -> its state is unknown and the room never says "still"
+        st2["js_age"] = 30.0
+        d.poll_once(now=105.0)
+        v = d.pir_view(now=105.0)
+        self.assertFalse(v["boards"][1]["fresh"])
+        self.assertEqual(v["room"], "unknown")
+        # ... but motion on a fresh board still shows
+        st1["m_hist"] = [[105.0, 9.0]]
+        d.poll_once(now=105.1)
+        self.assertEqual(d.pir_view(now=105.1)["room"], "motion")
+        # sensitivity: a higher threshold for board 1 hides the 9 sigma reading
+        v = d.pir_view(now=105.1, thr=[10.0, None])
+        self.assertFalse(v["boards"][0]["motion"])
+        self.assertEqual(v["boards"][0]["threshold"], 10.0)
+        self.assertEqual(v["boards"][1]["threshold"], 5.0)
+        # a lab_server without m_hist (older) -> no events, no crash
+        st1.pop("m_hist")
+        d.poll_once(now=106.0)
+        self.assertEqual(d.pir_view(now=106.0)["boards"][0]["events"], [-6.5, -1.0])
 
     def test_signal_quality_and_packet_loss_is_unknown(self):
         Q = presence_dashboard.Dashboard.quality_of
@@ -2347,6 +2651,95 @@ class TestPresenceDashboard(TmpDirCase):
         self.assertEqual(fa["calibrated"], ["2026-12-05 00:30"])
         self.assertIs(fa["same_night"], True)
 
+    def test_shadow_report_reanchor_section(self):
+        # D-184: per-window shares of the live decision and the "ra" bits,
+        # the identity self-check, BASE and re-anchor events
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 8, 2, 0).timestamp()     # 02:00 local, 2 lines/s
+        recs = [flog_base(0, source=0, rssi=127, nf=127)]
+        # 02:00-02:05 identity: ra bit 0 == present (present on 1 line in 10)
+        for k in range(600):
+            pr = 1 if k % 10 == 0 else 0
+            recs.append(flog_detect4(500 * k, pr, pr | (pr << 1) | (pr << 2)))
+        recs.append(flog_ranch(300000, int(t0) + 300, 1, 0x0F, 6, 2.3, 1.4, ra_l=2.3, ra_s=1.4))
+        # 02:05-02:10 anchored: live present everywhere, ra bit 0/1 never, bit 2 always
+        for k in range(600, 1200):
+            recs.append(flog_detect4(500 * k, 1, 0b100, 2.3, 1.4))
+        # 10:00-10:05 (busy window): both present
+        busy0 = 8 * 3600 * 1000
+        for k in range(600):
+            recs.append(flog_detect4(busy0 + 500 * k, 1, 0b111, 2.3, 1.4))
+        recs.append(flog_ranch(busy0 + 400000, int(t0) + 8 * 3600 + 400, 2, 0x01, 0, 0.0, 0.0))
+        secs, cur = [], []
+        for rr in recs:
+            if sum(map(len, cur)) + len(rr) > 4096 - 64:
+                secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur)); cur = []
+            cur.append(rr)
+        secs.append(flog_sector(len(secs) + 1, 1, 0, int(t0 * 1e6), cur))
+        dump = os.path.join(self.tmp, "ra.bin")
+        with open(dump, "wb") as f:
+            f.write(b"".join(secs))
+        out = os.path.join(self.tmp, "ras")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([dump, out])
+        shadow_report.BUSY_WIN[0] = presence_dashboard.parse_window("10:00-18:00")
+        try:
+            r = shadow_report.analyse(out, presence_dashboard.parse_window("00:00-08:00"))
+        finally:
+            shadow_report.BUSY_WIN[0] = None
+        ra = r["reanchor"]
+        self.assertEqual(r["bit0_mismatch"], 0)
+        self.assertEqual((ra["identity_lines"], ra["bit0_mismatch_identity"]), (600, 0))
+        e = ra["shares"]["empty"]
+        self.assertEqual(e["lines"], 1200)
+        self.assertAlmostEqual(e["live"], (60 + 600) / 1200, places=4)
+        self.assertAlmostEqual(e["ra0"], 60 / 1200, places=4)
+        self.assertAlmostEqual(e["ra1"], 60 / 1200, places=4)
+        self.assertAlmostEqual(e["ra2"], 660 / 1200, places=4)
+        self.assertEqual(ra["shares"]["busy"]["ra0"], 1.0)
+        self.assertEqual([x["kind"] for x in ra["events"]], ["anchor", "reset"])
+        self.assertEqual(ra["base"][0]["source"], 0)
+        md = shadow_report.to_markdown([r], "00:00-08:00")
+        self.assertIn("ra bit 0 != present on **0** of 600 lines", md)
+        self.assertIn("| 00:00-08:00 (assumed empty) | 1200 | 55.0 % | 5.0 % | 5.0 % | 55.0 % |", md)
+        self.assertIn("busy window (assumed occupied)", md)
+        self.assertIn("stale, APPLIED in the shadow: L +2.30, S 1.40", md)
+        self.assertIn("re-anchor reset", md)
+        self.assertIn("BASE", md)
+        self.assertNotIn("accuracy:", md.lower().replace("never an accuracy", "").replace("not an accuracy", ""))
+        # the night summary skips the export-only lines (a "base" or "ranch"
+        # line between detect lines must not read as a new "detect" event);
+        # js11_to_log keeps them as non-detect rows, which the scorer only counts
+        n = presence_dashboard.summarise_night(out, presence_dashboard.parse_window("00:00-08:00"))
+        self.assertEqual([e["state"] for e in n["events"]], ["detect"])
+        self.assertEqual(sum(h["detect_lines"] for h in n["hours"]), 1800)
+        logp = os.path.join(self.tmp, "ras.log")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(js11_to_log.main([out, logp]), 0)
+        with open(logp) as f:
+            body = f.read()
+        self.assertEqual(body.count('"state":"detect"'), 1800)
+        self.assertIn("1803 JS11 rows (3 not 'detect')", body)
+        # a self-check failure is visible
+        bad = [flog_detect4(500 * k, 1, 0, 0.0, 1.0) for k in range(10)]
+        with open(os.path.join(self.tmp, "rb.bin"), "wb") as f:
+            f.write(flog_sector(1, 1, 0, int(t0 * 1e6), bad))
+        out2 = os.path.join(self.tmp, "rbs")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([os.path.join(self.tmp, "rb.bin"), out2])
+        r2 = shadow_report.analyse(out2, presence_dashboard.parse_window("00:00-08:00"))
+        self.assertEqual(r2["reanchor"]["bit0_mismatch_identity"], 10)
+        # a log without "ra" has no section
+        old = [flog_rec(6, flog_d3_payload(500 * k, 0)) for k in range(10)]
+        with open(os.path.join(self.tmp, "rc.bin"), "wb") as f:
+            f.write(flog_sector(1, 1, 0, int(t0 * 1e6), old))
+        out3 = os.path.join(self.tmp, "rcs")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flog_export.main([os.path.join(self.tmp, "rc.bin"), out3])
+        r3 = shadow_report.analyse(out3, presence_dashboard.parse_window("00:00-08:00"))
+        self.assertIsNone(r3["reanchor"])
+        self.assertNotIn("Re-anchor", shadow_report.to_markdown([r3], "00:00-08:00"))
+
     def test_http_guard(self):
         d = self._dash()
         presence_dashboard.Handler.dash = d
@@ -2372,5 +2765,619 @@ class TestPresenceDashboard(TmpDirCase):
             srv.server_close()
 
 
+# --------------------------------------------------------------------------
+# D-185: LD2410C reference logger and scorer
+# --------------------------------------------------------------------------
+# The two report frames printed in the vendor's "HLK-LD2410C Serial
+# communication protocol v1.00", section 2.3.2 (Table 14 examples).
+LD_BASIC = bytes.fromhex("F4F3F2F1 0D00 02AA02510000 00003B 0000 5500 F8F7F6F5".replace(" ", ""))
+LD_ENG = bytes.fromhex(("F4F3F2F1 2300 01AA031E003C00003900000808"
+                        "3C2205030304030605 0000391013060608 04 0305 5500 F8F7F6F5").replace(" ", ""))
+
+
+class FakePort:
+    def __init__(self, device, vid=None, pid=None, serial_number=None, description=""):
+        self.device, self.vid, self.pid = device, vid, pid
+        self.serial_number, self.description = serial_number, description
+
+
+def ld_frame(state, move_cm=0, move_e=0, still_cm=0, still_e=0, det_cm=0):
+    data = bytes([2, 0xAA, state]) + move_cm.to_bytes(2, "little") + bytes([move_e]) + \
+        still_cm.to_bytes(2, "little") + bytes([still_e]) + det_cm.to_bytes(2, "little") + b"\x55\x00"
+    return ref_ld2410.HEADER + len(data).to_bytes(2, "little") + data + ref_ld2410.FOOTER
+
+
+class TestRefLd2410(TmpDirCase):
+    def test_vendor_basic_example(self):
+        fr, used, bad = ref_ld2410.parse_stream(LD_BASIC)
+        self.assertEqual((len(fr), used, bad), (1, len(LD_BASIC), 0))
+        f = fr[0]
+        # state 2 = stationary; moving 81 cm energy 0; stationary 0 cm energy 59
+        # (0x3B); detection 0 cm. Reading the stationary distance as one byte
+        # (as the Rust ld2410 1.0.0 crate does) would give energy 0 instead.
+        self.assertEqual((f["type"], f["state"], f["move_cm"], f["move_e"],
+                          f["still_cm"], f["still_e"], f["det_cm"]), (2, 2, 81, 0, 0, 59, 0))
+
+    def test_vendor_engineering_example(self):
+        self.assertEqual(len(LD_ENG), 4 + 2 + 0x23 + 4)
+        fr, used, bad = ref_ld2410.parse_stream(LD_ENG)
+        self.assertEqual((len(fr), bad), (1, 0))
+        f = fr[0]
+        self.assertEqual((f["type"], f["state"], f["move_cm"], f["move_e"], f["still_cm"],
+                          f["still_e"], f["det_cm"]), (1, 3, 30, 60, 0, 57, 0))
+        self.assertEqual(f["move_gates"], [0x3C, 0x22, 5, 3, 3, 4, 3, 6, 5])
+        self.assertEqual(f["still_gates"], [0, 0, 0x39, 0x10, 0x13, 6, 6, 8, 4])
+        self.assertEqual(f["extra"], [3, 5])
+
+    def test_stream_split_garbage_and_resync(self):
+        good = ld_frame(1, 120, 40)
+        bad_tail = ld_frame(1)[:-1] + b"\x00"
+        bad_len = ref_ld2410.HEADER + b"\xff\x00" + b"\x00" * 10
+        stream = b"\x01\x02" + good + bad_tail + bad_len + LD_BASIC + good
+        frames, buf, bad = [], b"", 0
+        for i in range(0, len(stream), 7):          # 7-byte reads split every frame
+            buf += stream[i:i + 7]
+            fr, used, b = ref_ld2410.parse_stream(buf)
+            frames += fr
+            bad += b
+            buf = buf[used:]
+        self.assertEqual([f["state"] for f in frames], [1, 2, 1])
+        self.assertGreaterEqual(bad, 2)
+        self.assertEqual(ref_ld2410.parse_stream(b"\xF4\xF3")[1], 0)   # partial header kept
+
+    def test_noise_states_and_wrong_type_rejected(self):
+        d = bytearray(ld_frame(1))
+        d[8] = 4                                     # background-noise state (V1.09)
+        self.assertEqual(ref_ld2410.parse_stream(bytes(d))[0], [])
+        d = bytearray(ld_frame(1))
+        d[6] = 3                                     # unknown data type
+        self.assertEqual(ref_ld2410.parse_stream(bytes(d))[0], [])
+
+    def test_second_summary_and_aggregator(self):
+        f0, f1 = ref_ld2410.decode_data(ld_frame(0)[6:-4]), ref_ld2410.decode_data(ld_frame(1, 200, 50)[6:-4])
+        f2 = ref_ld2410.decode_data(ld_frame(2, still_cm=150, still_e=30, det_cm=150)[6:-4])
+        s = ref_ld2410.summarise_second(100, [f1, f2, f0, f2])
+        self.assertEqual((s["n"], s["p"], s["present"], s["moving"], s["still"]), (4, 0.75, 1, 0.25, 0.5))
+        self.assertEqual((s["move_cm"], s["move_e"], s["still_cm"], s["still_e"]), (200, 50, 150, 30))
+        self.assertEqual(ref_ld2410.summarise_second(1, [f0, f0, f1])["present"], 0)
+        agg = ref_ld2410.SecondAggregator()
+        self.assertEqual(agg.add(10.1, [f1]), [])
+        self.assertEqual(agg.add(10.9, [f1]), [])
+        out = agg.add(11.0, [f0])
+        self.assertEqual((len(out), out[0]["t"], out[0]["n"]), (1, 10, 2))
+        out = agg.add(13.0, [])                      # second 11 is written when 13 starts
+        self.assertEqual((len(out), out[0]["t"], out[0]["present"]), (1, 11, 0))
+        self.assertEqual(agg.flush(), [])            # second 13 had no frame: nothing
+
+    def test_daily_writer(self):
+        w = ref_ld2410.DailyWriter(os.path.join(self.tmp, "ref"), {"tool": "t"})
+        t0 = time.mktime((2026, 12, 8, 23, 59, 59, 0, 0, -1))
+        w.write({"t": int(t0), "present": 1})
+        w.write({"t": int(t0) + 1, "present": 0})
+        w.close()
+        files = sorted(os.listdir(os.path.join(self.tmp, "ref")))
+        self.assertEqual(files, ["ref_2026-12-08.jsonl", "ref_2026-12-09.jsonl"])
+        with open(os.path.join(self.tmp, "ref", files[0]), encoding="utf-8") as f:
+            lines = [json.loads(x) for x in f]
+        self.assertIn("meta", lines[0])
+        self.assertEqual(lines[1]["present"], 1)
+
+    def test_port_safety(self):
+        ports = [FakePort("/dev/ttyACM0", 0x303A, 0x1001, "D0:CF:13:E0:02:3C"),
+                 FakePort("/dev/ttyUSB0", 0x10C4, 0xEA60, "0001"),
+                 FakePort("/dev/ttyS0")]
+        self.assertIn("Espressif", ref_ld2410.check_port("/dev/ttyACM0", ports))
+        self.assertIn("not a USB", ref_ld2410.check_port("/dev/ttyS0", ports))
+        self.assertIn("not a serial port", ref_ld2410.check_port("/dev/ttyUSB9", ports))
+        self.assertIn("in use", ref_ld2410.check_port("/dev/ttyUSB0", ports, "1234"))
+        self.assertIsNone(ref_ld2410.check_port("/dev/ttyUSB0", ports, ""))
+        self.assertIn("never use", ref_ld2410.list_ports_text(ports))
+
+    def test_cli_needs_explicit_port(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ref_ld2410.main([])
+
+
+class TestRefScore(TmpDirCase):
+    START = 1_796_700_000          # an arbitrary unix second
+
+    def _ref(self, plan, moving=1.0):
+        """plan: [(seconds, present)] -> ref JSONL folder."""
+        d = os.path.join(self.tmp, "ref")
+        os.makedirs(d, exist_ok=True)
+        t = self.START
+        with open(os.path.join(d, "ref_x.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"meta": {}}) + "\n")
+            for n, p in plan:
+                for _ in range(n):
+                    f.write(json.dumps({"t": t, "present": p, "moving": moving if p else 0.0,
+                                        "still": 0.0 if moving else (1.0 if p else 0.0)}) + "\n")
+                    t += 1
+        return d
+
+    def _board(self, plan, ra=None):
+        """plan: [(seconds, present)] -> a session with 2 detect lines a second."""
+        d = os.path.join(self.tmp, "sess")
+        w = SessionWriter(d, float(self.START))
+        t = self.START
+        for n, p in plan:
+            for _ in range(n):
+                for half in (0.0, 0.5):
+                    obj = {"t_ms": int((t - self.START + half) * 1000), "state": "detect",
+                           "present": p, "motion_sd": 0.0, "dev_sd": 0.0}
+                    if ra is not None:
+                        obj["ra"] = ra(p)
+                    w.js(t + half, obj)
+                t += 1
+        w.close()
+        return d
+
+    def test_perfect_agreement_and_guard(self):
+        plan = [(600, 0), (600, 1), (600, 0)]
+        r = ref_score.score(ref_score.load_board([self._board(plan)]),
+                            ref_score.load_reference([self._ref(plan)]), guard=5)
+        self.assertEqual(r["agreement_pct"], 100.0)
+        self.assertEqual(r["seconds_guarded"], 20)            # 2 changes x 2 x 5 s
+        self.assertEqual(r["counts"]["board_only"] + r["counts"]["ref_only"], 0)
+        self.assertEqual(r["arrivals"], {"n": 1, "missed": 0, "delay_median_s": 0, "delay_max_s": 0})
+
+    def test_board_lag_inside_guard_is_not_error(self):
+        ref = self._ref([(600, 0), (600, 1)])
+        brd = self._board([(603, 0), (597, 1)])                # 3 s late
+        r = ref_score.score(ref_score.load_board([brd]), ref_score.load_reference([ref]), guard=5)
+        self.assertEqual(r["agreement_pct"], 100.0)
+        self.assertEqual(r["arrivals"]["delay_median_s"], 3)
+
+    def test_stuck_board_and_still_target(self):
+        ref = self._ref([(900, 0), (900, 1)], moving=0.0)       # a still person
+        brd = self._board([(1800, 1)])                         # stuck on
+        r = ref_score.score(ref_score.load_board([brd]), ref_score.load_reference([ref]), guard=5)
+        self.assertEqual(r["board_present_when_ref_empty_pct"], 100.0)
+        self.assertEqual(r["board_empty_when_ref_still_only_pct"], 0.0)
+        self.assertEqual(r["ref_seconds_moving"], 0)
+        w = r["windows"]
+        self.assertEqual((w["board_only"], w["both"]), (3, 3))
+        brd2 = self._board([(1800, 0)])                        # deaf board
+        r2 = ref_score.score(ref_score.load_board([brd2]), ref_score.load_reference([ref]), guard=5)
+        self.assertEqual(r2["board_empty_when_ref_still_only_pct"], 100.0)
+        self.assertEqual(r2["arrivals"]["missed"], 1)
+
+    def test_gaps_are_not_empty(self):
+        ref = self._ref([(300, 0)])
+        brd = self._board([(600, 1)])
+        r = ref_score.score(ref_score.load_board([brd]), ref_score.load_reference([ref]), guard=5)
+        self.assertEqual(r["seconds_common"], 300)              # seconds 300-599: no reference
+
+    def test_ra_bits_and_cli(self):
+        plan = [(600, 0), (600, 1)]
+        brd = self._board(plan, ra=lambda p: 0b101 if p else 0b010)
+        ref = self._ref(plan)
+        out = io.StringIO()
+        js = os.path.join(self.tmp, "r.json")
+        with contextlib.redirect_stdout(out):
+            rc = ref_score.main([brd, "--ref", ref, "--json", js, "--label", "b1"])
+        self.assertEqual(rc, 0)
+        with open(js, encoding="utf-8") as f:
+            res = json.load(f)
+        self.assertEqual(set(res), {"live", "ra0", "ra1", "ra2"})
+        self.assertEqual(res["ra0"]["agreement_pct"], 100.0)
+        self.assertEqual(res["ra1"]["agreement_pct"], 0.0)
+        self.assertIn("not an accuracy", out.getvalue())
+        csvp = os.path.join(self.tmp, "ref.csv")
+        with open(csvp, "w", encoding="utf-8") as f:
+            f.write("t,present\n" + "".join("%d,0\n" % (self.START + i) for i in range(600)))
+        self.assertEqual(len(ref_score.load_reference([csvp])), 600)
+
+
+class TestAutoLearn(unittest.TestCase):
+    """auto_learn.py: quiet hours found in the data, a per-board sensitivity,
+    and a held-out check on the later half of the quiet seconds."""
+
+    def _secs(self, night_level, day_level, drift=0.0, days=2, seed=3):
+        import random
+        rng = random.Random(seed)
+        out = {}
+        t0 = 1_800_000_000 - 1_800_000_000 % 86400      # midnight UTC
+        for d in range(days):
+            for s in range(0, 86400, 5):
+                h = s // 3600
+                busy = 10 <= h < 19
+                lvl = day_level if busy else night_level + drift * (d * 86400 + s) / 86400
+                out[t0 + d * 86400 + s] = abs(rng.gauss(0, 1)) * lvl + (rng.random() < 0.3) * busy * 40
+        return out
+
+    def test_finds_the_night_and_passes_the_held_out_check(self):
+        import auto_learn
+        r = auto_learn.learn_board(self._secs(1.0, 10.0), tz_offset_s=0)
+        self.assertEqual(r["quiet_hours"], [19, 10])
+        self.assertGreaterEqual(r["learned_threshold"], auto_learn.FLOOR)
+        self.assertLessEqual(r["quiet_motion_share_learned"], auto_learn.TARGET_FA)
+        self.assertGreater(r["busy_motion_share_learned"], 0.3)
+        self.assertTrue(r["holdout"]["passed"])
+
+    def test_a_noisy_board_gets_a_higher_sensitivity(self):
+        import auto_learn
+        a = auto_learn.learn_board(self._secs(1.0, 10.0), tz_offset_s=0)
+        b = auto_learn.learn_board(self._secs(4.0, 40.0), tz_offset_s=0)
+        self.assertGreater(b["learned_threshold"], 2 * a["learned_threshold"])
+
+    def test_a_drifting_board_fails_the_held_out_check(self):
+        import auto_learn
+        r = auto_learn.learn_board(self._secs(2.0, 40.0, drift=3.0), tz_offset_s=0)
+        self.assertFalse(r["holdout"]["passed"])
+
+    def test_only_data_after_the_latest_calibration_counts(self):
+        import auto_learn
+        misfit = self._secs(6.0, 40.0, days=2)            # old baseline: noisy nights
+        t_cal = max(misfit) + 1
+        good = {s + t_cal + 1 - min(misfit): v for s, v in self._secs(1.0, 10.0, days=2, seed=9).items()}
+        both = dict(misfit); both.update(good)
+        now = max(good) + 10
+        new = auto_learn.learn([both], ["b"], now=now, cals=[t_cal])["boards"][0]
+        old = auto_learn.learn([both], ["b"], now=now, cals=[None])["boards"][0]
+        alone = auto_learn.learn([good], ["b"], now=now)["boards"][0]
+        self.assertEqual(new["learned_threshold"], alone["learned_threshold"])
+        self.assertGreater(old["learned_threshold"], 2 * new["learned_threshold"])
+        far = auto_learn.learn([good], ["b"], now=now + 30 * 86400)["boards"][0]
+        self.assertIn("error", far)                          # older than MAX_AGE_DAYS
+
+    def test_only_a_fresh_calibration_resets_the_learner(self):
+        import auto_learn
+        import struct as st
+        d = tempfile.mkdtemp()
+        try:
+            recs = [(100.0, {"state": "detect", "m_max": 9.0}),
+                    (200.0, {"state": "base", "source": 1, "ok": 1}),        # calibrated now
+                    (300.0, {"state": "detect", "m_max": 1.0}),
+                    (400.0, {"state": "base", "source": 0, "ok": 1}),        # stored baseline at boot
+                    (500.0, {"state": "ranch", "kind": 0}),                  # re-anchor block (every 30 min)
+                    (600.0, {"state": "base", "source": 1, "ok": 0}),        # failed calibration
+                    (700.0, {"state": "detect", "m_max": 2.0})]
+            with open(os.path.join(d, "csi.bin"), "wb") as f:
+                for t, o in recs:
+                    body = js11(o)
+                    f.write(st.pack("<Id", len(body) + 8, t) + body)
+            cal = []
+            secs = auto_learn.seconds_from_session(d, cal)
+            self.assertEqual(cal, [200.0])
+            self.assertEqual(sorted(secs), [100, 300, 700])
+            self.assertEqual(sorted(auto_learn.recent(secs, max(cal), 800.0)), [300, 700])
+        finally:
+            shutil.rmtree(d)
+
+    def test_too_little_data(self):
+        import auto_learn
+        self.assertIn("error", auto_learn.learn_board({}))
+        self.assertIn("error", auto_learn.learn_board({i: 1.0 for i in range(1000)}, tz_offset_s=0))
+
+    def test_run_reads_the_central_files_and_writes_the_report(self):
+        import auto_learn
+        d = tempfile.mkdtemp()
+        try:
+            secs = self._secs(1.0, 10.0, days=1)
+            with open(os.path.join(d, "motion_x.jsonl"), "w") as f:
+                f.write(json.dumps({"meta": {"boards": ["b1", "b2"]}}) + "\n")
+                for s, v in secs.items():
+                    f.write(json.dumps({"t": s, "m": [v, None], "p": [0, None]}) + "\n")
+            out = os.path.join(d, "learned.json")
+            rep = auto_learn.run(d, [], out)
+            self.assertTrue(os.path.isfile(out))
+            self.assertIn("learned_threshold", rep["boards"][0])
+            self.assertIn("error", rep["boards"][1])
+        finally:
+            shutil.rmtree(d)
+
+
+class TestMultiRef(unittest.TestCase):
+    """multiref.py: Espressif-style wander/jitter against several learned
+    empty-room references (synthetic frames, 50/s, 245 subcarriers)."""
+
+    def setUp(self):
+        import multiref
+        self.m = multiref
+        self._q = multiref.QUIET_S
+        multiref.QUIET_S = 120               # 30 min in production; 2 min keeps the tests short
+        self.ALL = (0, 0)                     # quiet hours = every hour
+        self.rng = np.random.default_rng(5)
+        self.A = self.rng.uniform(20, 60, 245)
+        self.B = self.A * (1 + 0.08 * self.rng.standard_normal(245))     # empty room, door moved
+        self.C = self.A * (1 + 0.08 * self.rng.standard_normal(245))     # someone sitting (new static pattern)
+
+    def tearDown(self):
+        self.m.QUIET_S = self._q
+
+    def run_state(self, mr, t, secs, base, present=0, move=False):
+        for k in range(int(secs * 50)):
+            tt = t + k / 50.0
+            mod = (0.15 * self.rng.standard_normal(245)) if move else 0.002 * self.rng.standard_normal(245)
+            mr.frame(tt, 490, base * (1 + mod))
+            if k % 25 == 0:
+                mr.firmware(tt, present)
+        return t + secs
+
+    def test_learns_two_empty_states_and_still_detects(self):
+        mr = self.m.MultiRef(learned_hours=self.ALL)
+        t = self.run_state(mr, 1000.0, 200, self.A)               # 120 s quiet, then learning
+        self.assertEqual(mr.status()["refs"], 1)
+        self.assertFalse(mr.status()["someone"])
+        t = self.run_state(mr, t, 30, self.B)                      # a second empty state: learned, not alarmed
+        self.assertEqual(mr.status()["refs"], 2)
+        self.assertFalse(mr.status()["someone"])
+        t = self.run_state(mr, t, 10, self.A)                      # back to the first: still empty
+        self.assertFalse(mr.status()["someone"])
+        t = self.run_state(mr, t, 10, self.C, present=1)           # someone still (the board sees them)
+        st = mr.status()
+        self.assertTrue(st["someone"])
+        self.assertFalse(st["move"])
+        self.assertEqual(st["refs"], 2)                             # not learned while the board says present
+        t = self.run_state(mr, t, 6, self.A, present=1, move=True)  # walking
+        self.assertTrue(mr.status()["move"])
+
+    def test_no_learning_outside_the_quiet_hours_or_before_120_s(self):
+        mr = self.m.MultiRef(learned_hours=self.ALL)
+        self.run_state(mr, 1000.0, 100, self.A)                     # < QUIET_S of firmware lines
+        self.assertEqual(mr.status()["refs"], 0)
+        mr0 = self.m.MultiRef()                                     # no trusted quiet hours: never by itself
+        self.run_state(mr0, 1000.0, 200, self.A)
+        self.assertEqual(mr0.status()["refs"], 0)
+        h = time.localtime(5000.0).tm_hour
+        mr2 = self.m.MultiRef(learned_hours=((h + 2) % 24, (h + 5) % 24))
+        self.run_state(mr2, 5000.0, 200, self.A)
+        self.assertEqual(mr2.status()["refs"], 0)
+        self.assertIsNone(mr2.status()["someone"])                  # untrained: no verdict
+
+    def test_a_board_stuck_on_present_still_learns_from_low_motion(self):
+        mr = self.m.MultiRef(learned_hours=self.ALL)
+        mr.motion_thr = 15.0
+        t = 1000.0
+        for k in range(200 * 50):
+            tt = t + k / 50.0
+            mr.frame(tt, 490, self.A * (1 + 0.002 * self.rng.standard_normal(245)))
+            if k % 25 == 0:
+                mr.firmware(tt, 1, 6.0)                            # says present, motion 6 < 15
+        self.assertEqual(mr.status()["refs"], 1)
+        mr.firmware(t + 201, 1, 20.0)                              # real motion: learning stops
+        self.assertEqual(mr.last_present_t, t + 201)
+
+    def test_other_frame_lengths_are_never_mixed_in(self):
+        mr = self.m.MultiRef(learned_hours=self.ALL)
+        short = self.rng.uniform(20, 60, 106)
+        t = 1000.0
+        for k in range(200 * 50):                                  # 1 in 6 frames is a 212 B frame
+            tt = t + k / 50.0
+            if k % 6 == 0:
+                mr.frame(tt, 212, short)
+            else:
+                mr.frame(tt, 490, self.A * (1 + 0.002 * self.rng.standard_normal(245)))
+            if k % 25 == 0:
+                mr.firmware(tt, 0)
+        self.assertEqual(mr.length, 490)
+        self.assertEqual(mr.status()["refs"], 1)
+
+    def test_a_busy_room_is_not_learned_as_empty(self):
+        mr = self.m.MultiRef(learned_hours=self.ALL)
+        t = self.run_state(mr, 1000.0, 200, self.A)
+        self.assertEqual(mr.status()["refs"], 1)
+        for k in range(6):                                          # 6 new static states in a few minutes
+            st = self.A * (1 + 0.08 * self.rng.standard_normal(245))
+            t = self.run_state(mr, t, 20, st)
+        s = mr.status()
+        self.assertEqual(s["churn_events"], 1)
+        self.assertEqual(s["refs"], 0)                              # every reference of that hour undone
+        self.assertGreater(s["paused_h"], 23)
+        self.assertIsNone(s["someone"])                             # untrained again: no verdict
+        t = self.run_state(mr, t, 20, self.A)
+        self.assertEqual(mr.status()["refs"], 0)                    # paused: learns nothing by itself
+        mr.train(30, now=t)                                         # "train now" still works
+        self.run_state(mr, t, 50, self.A)
+        self.assertEqual(mr.status()["refs"], 1)
+
+    def test_train_now_and_save_load(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "mr.json")
+            mr = self.m.MultiRef(p)
+            mr.train(60, now=1000.0)
+            self.run_state(mr, 1000.0, 14, self.C, present=1)       # the user walks out: not learned
+            self.assertEqual(mr.status()["refs"], 0)
+            self.assertGreater(mr.status()["leave_left"], 0)
+            self.run_state(mr, 1015.0, 70, self.A, present=1)       # room empty: learns
+            self.assertEqual(mr.status()["refs"], 1)
+            self.assertIsNotNone(mr.status()["thr_w"])
+            mr2 = self.m.MultiRef(p)
+            self.assertEqual(len(mr2.refs), 1)
+            self.assertEqual(mr2.length, 490)
+            self.run_state(mr2, 2000.0, 8, self.C, present=1)
+            self.assertTrue(mr2.status()["someone"])
+        finally:
+            shutil.rmtree(d)
+
+
+
+class TestWalkTest(unittest.TestCase):
+    """Guided walk test: scored against the neighbouring still blocks."""
+
+    def _rows(self, blocks, fn, n=2, drop=()):
+        rows = {}
+        for s in range(int(blocks[0]["t0"]), int(blocks[-1]["t1"]) + 1):
+            b = next((x for x in blocks if x["t0"] <= s < x["t1"]), None)
+            if s in drop:
+                continue
+            rows[s] = [fn(i, b, s) for i in range(n)]
+        return rows
+
+    def test_schedule(self):
+        bl = walk_test.schedule(2, 100.0)
+        self.assertEqual(sum(1 for b in bl if b["kind"] == "walk"), 6)
+        for a, b in zip(bl, bl[1:]):
+            self.assertEqual(a["t1"], b["t0"])
+        self.assertIn("1 flash", bl[1]["text"])
+        self.assertIn("2 flashes", [b for b in bl if b["kind"] == "move"][1]["text"])
+
+    def test_busy_background_clear_walk(self):
+        import random
+        rnd = random.Random(1)
+        bl = walk_test.schedule(2, 0.0)
+        # others move all the time (background 3..30), the user's walk adds 60..120 on the board at that spot only
+        def f(i, b, s):
+            v = rnd.uniform(3, 30)
+            if b and b["kind"] == "walk" and b["spot"] == i:
+                v += rnd.uniform(60, 120)
+            return v
+        r = walk_test.score(bl, self._rows(bl, f), 2)
+        for i in range(2):
+            own = r["boards"][i]["at_own_spot"]
+            self.assertEqual(own["verdict"], "clear")
+            self.assertEqual((own["pairs"], own["pairs_clear"]), (3, 3))
+            self.assertTrue(own["still_p90"] < own["suggested_level"] < own["walk_median"])
+            self.assertTrue(all(x is not None and x <= 1 for x in own["react_s"]))
+            self.assertEqual(r["boards"][i]["at_other_spot"][0]["verdict"], "not distinguishable")
+
+    def test_busy_background_no_contrast(self):
+        import random
+        rnd = random.Random(2)
+        bl = walk_test.schedule(2, 0.0)
+        r = walk_test.score(bl, self._rows(bl, lambda i, b, s: rnd.uniform(5, 100)), 2)
+        for i in range(2):
+            own = r["boards"][i]["at_own_spot"]
+            self.assertNotEqual(own["verdict"], "clear")
+            self.assertIsNone(own["suggested_level"]) if own["verdict"] == "not distinguishable" else None
+
+    def test_missing_seconds(self):
+        bl = walk_test.schedule(2, 0.0)
+        walk1 = [b for b in bl if b["kind"] == "walk" and b["spot"] == 0][0]
+        drop = set(range(int(walk1["t0"]), int(walk1["t1"])))
+        r = walk_test.score(bl, self._rows(bl, lambda i, b, s: 50.0 if (b and b["kind"] == "walk" and b["spot"] == i) else 2.0, drop=drop), 2)
+        own = r["boards"][0]["at_own_spot"]
+        self.assertGreater(r["boards"][0]["missing_s"], 0)
+        self.assertEqual(own["pairs"], 2)                  # the empty walk block is not a pair
+        self.assertEqual(walk_test.score(bl, {}, 2)["boards"][0]["at_own_spot"]["verdict"], "not enough data")
+
+    def test_server_clock_and_save(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            d = range_dashboard.Dashboard([("b1", "http://x1"), ("b2", "http://x2")],
+                                          os.path.join(tmp, "c.json"), {}, fetch=lambda *a, **k: {})
+            self.assertEqual(d.walk_status(1000.0)["state"], "idle")
+            st = d.walk_start(1000.0)
+            self.assertEqual(st["state"], "ready")
+            with self.assertRaises(ValueError):
+                d.walk_start(1001.0)
+            bl = d.walk["blocks"]
+            for s in range(int(bl[0]["t0"]), int(bl[-1]["t1"]) + 1):
+                b = next((x for x in bl if x["t0"] <= s < x["t1"]), None)
+                for i in range(2):
+                    d.mhist.add(i, s + 0.5, 80.0 if (b and b["kind"] == "walk" and b["spot"] == i) else 2.0)
+            self.assertEqual(d.walk_status(bl[3]["t0"] + 1)["state"], "running")
+            done = d.walk_status(bl[-1]["t1"] + 3, out_dir=tmp)
+            self.assertEqual(done["state"], "done")
+            self.assertEqual(done["result"]["boards"][1]["at_own_spot"]["verdict"], "clear")
+            self.assertTrue(os.path.exists(done["file"]))
+        finally:
+            shutil.rmtree(tmp)
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCentralMap(TmpDirCase):
+    LAYOUT = {"version": 1, "cols": 16, "rows": 10, "cell_m": 0.3, "seats": [],
+              "board": {"col": 2, "row": 5}, "ap": {"col": 8, "row": 5}}
+
+    def _geom(self):
+        return central_map.geometry(self.LAYOUT, [{"col": 2, "row": 5}, {"col": 13, "row": 5}])
+
+    def test_activation_scale(self):
+        A = central_map.activation
+        self.assertEqual((A(None, 8), A(4, 8), A(0, 8)), (0.0, 0.0, 0.0))
+        self.assertAlmostEqual(A(8, 8), 0.5)
+        self.assertEqual(A(16, 8), 1.0)
+
+    def test_cloud_follows_the_active_link(self):
+        g = self._geom()
+        ap_x, b1_x, b2_x = g["ap"][0], g["boards"][0][0], g["boards"][1][0]
+        c1 = central_map.cloud_grid(g, [30.0, 1.0], [8, 8], 1.0)
+        c2 = central_map.cloud_grid(g, [1.0, 30.0], [8, 8], 1.0)
+        cb = central_map.cloud_grid(g, [30.0, 30.0], [8, 8], 1.0)
+        self.assertLess(c1["peak"][0], ap_x)          # board 1's side
+        self.assertGreater(c2["peak"][0], ap_x)       # board 2's side
+        self.assertLess(abs(cb["peak"][0] - ap_x), 0.6)   # both: near the AP
+        c0 = central_map.cloud_grid(g, [1.0, 1.0], [8, 8], 1.0)
+        self.assertEqual((max(c0["vals"]), c0["peak"]), (0, None))
+        self.assertTrue(b1_x < ap_x < b2_x)
+
+    def test_device_geometry_unchanged_without_room_values(self):
+        lay = {"cols": 10, "rows": 8, "cell_m": 0.6, "ap": {"col": 5, "row": 2}}
+        cells = [{"col": 3, "row": 2}, {"col": 7, "row": 2}]
+        g0, g1 = central_map.geometry(lay, cells), central_map.device_geometry(lay, cells, None)
+        for k in ("W", "D", "ap", "boards"):
+            self.assertEqual(g0[k], g1[k])
+        self.assertFalse(g1["from_room"])
+        self.assertEqual(g1["from"], {"ap": "cell", "boards": ["cell", "cell"]})
+        room = {"size": {"W": 7.5, "D": 5.0, "H": 2.8},
+                "devices": {"ap": {"x": 1.0, "y": 2.2, "z": 0.5, "yaw": 90}, "boards": [None, {"x": 6.0, "y": 1.1, "z": 4.0, "yaw": 180}]}}
+        g2 = central_map.device_geometry(lay, cells, room)
+        self.assertEqual((g2["W"], g2["D"], g2["ap"]), (7.5, 5.0, (1.0, 2.2, 0.5)))
+        self.assertEqual(g2["boards"], [g0["boards"][0], (6.0, 1.1, 4.0)])
+        self.assertEqual(g2["from"]["boards"], ["cell", "room"])
+        self.assertEqual(g2["yaw"]["boards"], [None, 180.0])
+
+    def test_placement_scores_candidates(self):
+        room = {"size": {"W": 6.0, "D": 4.0, "H": 2.7}, "items": [
+                    {"type": "chair", "x": 3.0, "z": 3.0, "w": 0.5, "d": 0.5, "h": 0.9, "rot": 0, "label": ""},
+                    {"type": "chair", "x": 3.5, "z": 3.0, "w": 0.5, "d": 0.5, "h": 0.9, "rot": 0, "label": ""}],
+                "devices": {"ap": {"x": 0.3, "y": 2.0, "z": 3.0, "yaw": 0}, "boards": []}}
+        geom = {"W": 6.0, "D": 4.0, "ap": (0.3, 2.0, 3.0), "boards": [(0.3, 0.8, 0.3), (0.8, 0.8, 0.3)]}
+        self.assertEqual(central_map.placement(geom, room, 0.124)["error"], "not enough input")
+        room["candidates"] = [{"x": 5.7, "y": 0.9, "z": 3.0, "yaw": 0, "label": "behind the chairs"},
+                              {"x": 0.3, "y": 0.8, "z": 0.3, "yaw": 0, "label": "corner"}]
+        r = central_map.placement(geom, room, 0.124)
+        self.assertEqual(r["targets"]["seats"], 2)
+        self.assertEqual(r["best"]["wide"]["label"], "behind the chairs")
+        self.assertEqual(r["current"]["wide"]["seats"]["covered"], 0.0)
+        top = [c for c in r["candidates"] if c["label"] == "behind the chairs"][0]
+        self.assertEqual(top["wide"]["seats"]["covered"], 1.0)
+        self.assertFalse(r["ranking_flips"])                      # same spot first under both widths
+
+    def test_fast_rise_slow_fall(self):
+        h = central_map.MotionHistory(1)
+        for s in range(100, 120):
+            h.add(0, s, 1.0)                   # quiet
+        h.add(0, 120, 32.0)                    # one strong second (thr 8 -> activation 1)
+        for s in range(121, 126):
+            h.add(0, s, 1.0)
+        self.assertAlmostEqual(central_map.smoothed(h, 120, [8])[0], 1.0)        # shows in the same second
+        u = [central_map.smoothed(h, s, [8])[0] for s in range(120, 126)]
+        self.assertTrue(all(a > b for a, b in zip(u, u[1:])))                   # falls steadily, no jump
+        self.assertAlmostEqual(u[3], 2 ** (-3 / central_map.HALF_S), places=3)
+        self.assertEqual(central_map.smoothed(h, 119, [8])[0], 0.0)
+
+    def test_history_smoothing_hysteresis_states_and_disk(self):
+        rec = os.path.join(self.tmp, "central")
+        h = central_map.MotionHistory(2, rec)
+        g = self._geom()
+        for s in range(1000, 1010):                    # board 1 moving 1000-1009
+            h.add(0, s + 0.2, 40.0, True)
+            h.add(1, s + 0.2, 0.5, False)
+        for s in range(1010, 1030):                    # then quiet; board 1 still "present"
+            h.add(0, s + 0.2, 1.0, s < 1015)
+            h.add(1, s + 0.2, 0.5, False)
+        c = central_map.stable_cloud(h, g, 1009, [8, 8])
+        self.assertEqual(c["states"], ["moving", "empty"])
+        self.assertIsNotNone(c["peak"])
+        # one quiet second does not drop it at once (smoothing)
+        self.assertGreater(central_map.stable_cloud(h, g, 1010, [8, 8])["A"], 0.35)
+        later = central_map.stable_cloud(h, g, 1013, [8, 8])
+        self.assertEqual(later["states"][0], "still")
+        gone = central_map.stable_cloud(h, g, 1025, [8, 8])
+        self.assertEqual((gone["peak"], gone["states"][0]), (None, "empty"))
+        # a board with no lines at all -> None, not "empty"
+        self.assertEqual(central_map.stable_cloud(h, g, 2000, [8, 8])["states"], [None, None])
+        # per-minute timeline and the day file, reloaded after a "restart"
+        tl = h.timeline(960, 1080, 60)
+        self.assertEqual([r[1][0] for r in tl], [40.0, 1.0])
+        self.assertEqual(h.flush(1030, ["b1", "b2"]), 28)   # seconds 1000-1027
+        h2 = central_map.MotionHistory(2, rec)
+        self.assertEqual(h2.load(1030), 28)
+        self.assertEqual(h2.at(1005)[0], 40.0)
+        self.assertEqual(central_map.stable_cloud(h2, g, 1013, [8, 8])["states"][0], "still")

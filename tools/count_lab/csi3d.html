@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSI in 3D - ESP32-C5 Wi-Fi sensing</title>
+<style>
+:root { --bg: #0b0d10; --panel: rgba(20,22,26,.88); --ink: #eeeeea; --ink2: #b9b8b0; --line: #2f2f2c; --hot: #eb6263; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+canvas:active { cursor: grabbing; }
+.panel { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+#top { left: 14px; top: 14px; max-width: 460px; }
+h1 { font-size: 17px; margin: 0 0 4px; }
+.muted { color: var(--ink2); font-size: 12px; }
+.btn { background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; margin: 6px 6px 0 0; }
+.btn[aria-pressed="true"] { border-color: #7fd6e8; color: #7fd6e8; }
+#right { right: 14px; top: 14px; width: 300px; }
+.big { font-size: 24px; font-weight: 750; font-variant-numeric: tabular-nums; }
+.big.hot { color: var(--hot); }
+.scale { height: 10px; border-radius: 3px; margin: 6px 0 2px; background: linear-gradient(90deg, #12313a, #1f6f80, #45b8cc, #a6ecf7, #ffffff); }
+.sr { display: flex; justify-content: space-between; }
+input[type=range] { width: 100%; }
+#note { left: 14px; bottom: 14px; max-width: 700px; font-size: 12px; color: var(--ink2); }
+#note b { color: var(--ink); }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="3D surface of the measured CSI amplitude: subcarriers across, time in depth, amplitude as height"></canvas>
+
+<div class="panel" id="top">
+  <h1>CSI in 3D · real data, live</h1>
+  <div class="muted" id="sub">connecting…</div>
+  <div id="pick"></div>
+  <button class="btn" id="spin" aria-pressed="false">Auto-rotate</button>
+  <button class="btn" id="reset">Reset view</button>
+  <a class="btn" href="/3d" style="text-decoration:none;display:inline-block">3D field</a>
+  <a class="btn" href="/" style="text-decoration:none;display:inline-block">2D floor plan</a>
+</div>
+
+<div class="panel" id="right">
+  <div class="muted">motion score now (firmware)</div>
+  <div class="big" id="mv">-</div>
+  <label class="muted" for="thr">Sensitivity: <b id="tv">5</b> σ (shared with the other views)</label>
+  <input type="range" id="thr" min="3" max="60" step="1" value="5">
+  <div class="muted" style="margin-top:8px">Colour = how far each point is from that subcarrier's own average over the window</div>
+  <div class="scale"></div>
+  <div class="sr muted"><span>steady</span><span>changing</span></div>
+  <div class="muted" style="margin-top:8px">Red ribbon on the right edge = the firmware's motion score at that moment (above your sensitivity).</div>
+</div>
+
+<div class="panel" id="note">
+  <b>What you see:</b> every line is <b>one Wi-Fi frame from the AP</b> as the board measured it (10 frames a second shown, last 20 s; newest in front).
+  Across = the <b>subcarriers</b> (the "waves", one per frequency in the channel); height = their <b>measured amplitude</b> (raw, no smoothing).
+  An empty, still room gives a steady surface; a person moving makes it <b>ripple</b> and light up. Flat zeros are subcarriers the
+  hardware does not use (guard and null tones). This is the board's own input, not a position: it does not show where a person is.
+  Drag to rotate, scroll to zoom.
+</div>
+
+<script>
+"use strict";
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const WIN_S = 20, BINS_MAX = 96;
+const thr = JSON.parse(localStorage.getItem("pirThr") || "[5,5]");
+let board = Number(new URLSearchParams(location.search).get("board") || 0);
+let rows = [], len = null, last = 0, all = null, spin = false, built = false;   // no auto-rotation
+let yaw = 0.35, pitch = 0.5, dist = 3.2, target = [0, 0.2, 0.8];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function resize() { const d = devicePixelRatio || 1; cv.width = innerWidth * d; cv.height = innerHeight * d; ctx.setTransform(d, 0, 0, d, 0, 0); }
+addEventListener("resize", resize); resize();
+function proj(p) {
+  let x = p[0] - target[0], y = p[1] - target[1], z = p[2] - target[2];
+  const cy = Math.cos(yaw), sy = Math.sin(yaw); [x, z] = [cy * x - sy * z, sy * x + cy * z];
+  const cp = Math.cos(pitch), sp = Math.sin(pitch); [y, z] = [cp * y + sp * z, -sp * y + cp * z];   // camera above, looking down
+  z += dist; if (z < 0.05) return null;
+  const f = Math.min(innerWidth, innerHeight) * 0.95;
+  return [innerWidth / 2 + f * x / z, innerHeight / 2 - f * y / z, z];
+}
+let drag = null;
+cv.addEventListener("mousedown", (e) => { drag = [e.clientX, e.clientY]; });
+addEventListener("mouseup", () => { drag = null; });
+addEventListener("mousemove", (e) => {
+  if (!drag) return;
+  yaw += (e.clientX - drag[0]) * 0.008; pitch = Math.max(0.05, Math.min(1.45, pitch + (e.clientY - drag[1]) * 0.006));
+  drag = [e.clientX, e.clientY];
+});
+cv.addEventListener("wheel", (e) => { e.preventDefault(); dist = Math.max(1.2, Math.min(10, dist * (e.deltaY > 0 ? 1.1 : 0.9))); }, { passive: false });
+document.getElementById("spin").onclick = (e) => { spin = !spin; e.target.setAttribute("aria-pressed", String(spin)); };
+document.getElementById("reset").onclick = () => { yaw = 0.35; pitch = 0.5; dist = 3.2; };
+const thrEl = document.getElementById("thr");
+function T() { return thr[board] ?? 5; }
+thrEl.oninput = () => { thr[board] = Number(thrEl.value); localStorage.setItem("pirThr", JSON.stringify(thr)); document.getElementById("tv").textContent = thr[board]; };
+
+// single-hue ramp (cyan), dark = steady, bright = changing
+const RAMP = ["#12313a", "#1a5563", "#1f6f80", "#3197ab", "#45b8cc", "#74d3e3", "#a6ecf7", "#ffffff"];
+function bin(a, nb) {
+  if (a.length <= nb) return a.slice();
+  const o = new Array(nb);
+  for (let i = 0; i < nb; i++) { const s = Math.floor(i * a.length / nb), e = Math.floor((i + 1) * a.length / nb); let t = 0; for (let k = s; k < e; k++) t += a[k]; o[i] = t / (e - s); }
+  return o;
+}
+
+function draw(tms) {
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  if (spin && !drag) yaw += 0.0015;
+  if (rows.length < 2) {
+    ctx.fillStyle = "#b9b8b0"; ctx.font = "14px system-ui"; ctx.textAlign = "center";
+    ctx.fillText(len === null && last === 0 ? "waiting for CSI frames from the board…" : "collecting…", innerWidth / 2, innerHeight / 2);
+    requestAnimationFrame(draw); return;
+  }
+  const nb = Math.min(BINS_MAX, rows[rows.length - 1][1].length);
+  const R = rows.map((r) => [r[0], bin(r[1], nb)]);
+  const tNow = R[R.length - 1][0];
+  // per-bin mean/std over the window; global height scale
+  const mean = new Array(nb).fill(0), sd = new Array(nb).fill(0);
+  let amax = 1;
+  for (const [, a] of R) for (let i = 0; i < nb; i++) { mean[i] += a[i]; if (a[i] > amax) amax = a[i]; }
+  for (let i = 0; i < nb; i++) mean[i] /= R.length;
+  for (const [, a] of R) for (let i = 0; i < nb; i++) sd[i] += (a[i] - mean[i]) ** 2;
+  const sdAll = []; for (let i = 0; i < nb; i++) { sd[i] = Math.sqrt(sd[i] / R.length); sdAll.push(sd[i]); }
+  sdAll.sort((p, q) => p - q);
+  const sdRef = Math.max(sdAll[Math.floor(sdAll.length * 0.25)] || 0.5, 0.5);   // quiet spread
+  const W = 2.0, D = 1.6, H = 0.55, X = (i) => -W / 2 + W * i / (nb - 1), Z = (t) => D * (tNow - t) / WIN_S, Y = (v) => H * v / amax;
+  // axes
+  const ax = (a, b, c) => { const p = proj(a), q = proj(b); if (!p || !q) return; ctx.strokeStyle = c; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke(); };
+  ax([-W / 2, 0, 0], [W / 2, 0, 0], "#3a3d42"); ax([-W / 2, 0, 0], [-W / 2, 0, D], "#3a3d42"); ax([-W / 2, 0, 0], [-W / 2, H, 0], "#3a3d42");
+  for (let s = 5; s < WIN_S; s += 5) ax([-W / 2, 0, D * s / WIN_S], [W / 2, 0, D * s / WIN_S], "#1d2024");
+  const lbl = (p3, t, c, al) => { const p = proj(p3); if (!p) return; ctx.font = "12px system-ui"; ctx.textAlign = al || "center"; ctx.fillStyle = c || "#b9b8b0"; ctx.fillText(t, p[0], p[1]); };
+  lbl([0, 0, -0.14], "subcarriers (frequency across the channel) →");
+  lbl([-W / 2 - 0.08, 0, D / 2], "time: older →", "#b9b8b0", "right");
+  lbl([-W / 2 - 0.05, H + 0.05, 0], "amplitude ↑", "#b9b8b0", "right");
+  lbl([W / 2 + 0.05, 0, 0], "now", "#eeeeea", "left"); lbl([W / 2 + 0.05, 0, D], `-${WIN_S} s`, "#b9b8b0", "left");
+  // rows back to front (by projected depth of the row's centre)
+  const order = R.map((r, k) => [k, (proj([0, 0, Z(r[0])]) || [0, 0, 0])[2]]).sort((p, q) => q[1] - p[1]);
+  for (const [k] of order) {
+    const [t, a] = R[k], z = Z(t);
+    const P = a.map((v, i) => proj([X(i), Y(v), z])), B0 = proj([X(0), 0, z]), B1 = proj([X(nb - 1), 0, z]);
+    if (P.some((p) => !p) || !B0 || !B1) continue;
+    // occluding fill under the line
+    ctx.fillStyle = "rgba(11,13,16,.92)"; ctx.beginPath(); ctx.moveTo(B0[0], B0[1]);
+    for (const p of P) ctx.lineTo(p[0], p[1]); ctx.lineTo(B1[0], B1[1]); ctx.closePath(); ctx.fill();
+    // segments grouped by colour level
+    const paths = RAMP.map(() => new Path2D());
+    for (let i = 0; i < nb - 1; i++) {
+      const dv = (Math.abs(a[i] - mean[i]) + Math.abs(a[i + 1] - mean[i + 1])) / 2 / sdRef;   // in units of the quiet spread
+      const lvl = Math.max(0, Math.min(RAMP.length - 1, Math.floor(Math.log2(1 + dv) * 2.2)));
+      paths[lvl].moveTo(P[i][0], P[i][1]); paths[lvl].lineTo(P[i + 1][0], P[i + 1][1]);
+    }
+    const front = 1 - Math.abs(z) / D;
+    ctx.lineWidth = 0.8 + 1.0 * front;
+    paths.forEach((p, l) => { ctx.strokeStyle = RAMP[l]; ctx.globalAlpha = 0.45 + 0.55 * front; ctx.stroke(p); });
+    ctx.globalAlpha = 1;
+  }
+  // motion ribbon (firmware score over the same time axis)
+  const mh = all && all.boards[board] ? all.boards[board].motion_hist || [] : [];
+  const nowHost = all ? all.now : tNow;
+  for (const [age, v] of mh) {
+    const t = nowHost + age; if (tNow - t > WIN_S || t > tNow + 1) continue;
+    const z = Z(t), hot = v >= T(), h = 0.04 + 0.3 * Math.max(0, Math.min(1, Math.log10(Math.max(v, 0.3) / 0.3) / 3));
+    const p = proj([W / 2 + 0.12, 0, z]), q = proj([W / 2 + 0.12, h, z]);
+    if (!p || !q) continue;
+    ctx.strokeStyle = hot ? "#eb6263" : "#4a4d52"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+  }
+  lbl([W / 2 + 0.12, 0.42, 0], "motion score", "#eb6263");
+  requestAnimationFrame(draw);
+}
+
+async function poll() {
+  try {
+    const j = await (await fetch(`/api/amp3d?board=${board}&since=${last}`, { cache: "no-store" })).json();
+    if (j.len !== null && j.len !== len) { rows = []; len = j.len; }
+    for (const r of j.rows || []) { rows.push(r); last = Math.max(last, r[0]); }
+    if (rows.length) { const tN = rows[rows.length - 1][0]; while (rows.length && tN - rows[0][0] > WIN_S) rows.shift(); }
+    if (j.error) document.getElementById("sub").textContent = "board's server: " + j.error;
+  } catch (e) { document.getElementById("sub").textContent = "range dashboard not reachable"; }
+}
+async function pollAll() {
+  try {
+    all = await (await fetch("/api/all", { cache: "no-store" })).json();
+    if (!built) {
+      built = true;
+      document.getElementById("pick").innerHTML = all.boards.map((b, i) => `<button class="btn" data-i="${i}" aria-pressed="${i === board}">${esc(b.name)}</button>`).join("");
+      document.querySelectorAll("#pick .btn").forEach((el) => el.onclick = () => {
+        board = Number(el.dataset.i); rows = []; len = null; last = 0;
+        document.querySelectorAll("#pick .btn").forEach((x) => x.setAttribute("aria-pressed", String(x === el)));
+        thrEl.value = T(); document.getElementById("tv").textContent = T();
+        history.replaceState(null, "", "?board=" + board);
+      });
+      thrEl.value = T(); document.getElementById("tv").textContent = T();
+    }
+    const b = all.boards[board], mv = b && b.ok ? b.motion_now : null, hot = mv != null && mv >= T(), el = document.getElementById("mv");
+    el.textContent = mv == null ? "NO DATA" : (hot ? "MOTION " : "quiet ") + mv.toFixed(1) + " σ"; el.className = "big" + (hot ? " hot" : "");
+    const s = (b && b.state) || {};
+    document.getElementById("sub").textContent = `${b ? b.name : "?"} · ${len ? len + " B frames, " + (rows.length ? rows[rows.length - 1][1].length : 0) + " subcarriers" : "no frames yet"} · ` +
+      `${s.rate ?? "-"} frames/s received, 10/s shown · signal ${s.rssi ?? "-"} dBm · ${new Date(all.now * 1000).toLocaleTimeString()}`;
+  } catch (e) { /* poll() reports */ }
+}
+setInterval(poll, 300); setInterval(pollAll, 1000); poll(); pollAll();
+if (new URLSearchParams(location.search).get("embed") === "1") {      // inside /central
+  document.getElementById("note").style.display = "none";
+  document.getElementById("right").style.display = "none";
+  document.querySelectorAll("#top .btn").forEach((e) => e.style.display = "none");
+  dist = 2.6;
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

@@ -36,7 +36,7 @@ static const char *TAG = "flog";
 #define FLOG_MAX_ERRORS  3
 
 enum { REC_DETECT = 1, REC_STATE = 2, REC_CS11 = 3, REC_BOOT = 4, REC_DETECT2 = 5,
-       REC_DETECT3 = 6 };
+       REC_DETECT3 = 6, REC_DETECT4 = 7, REC_BASE = 8, REC_RANCH = 9 };
 
 typedef struct {
     uint16_t n;                      /* bytes used in b (type + payload)   */
@@ -354,22 +354,20 @@ void flog_detect2(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
     post(it);
 }
 
-void flog_detect3(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
-                  int level, int rssi, float rate_hz, unsigned nsub,
-                  float m_max, unsigned shadow_bits,
-                  unsigned np, unsigned n_rx, unsigned n_end, unsigned n_inv, float mr_max,
-                  unsigned pk_q, unsigned pk_bb, unsigned pk_rate, unsigned pk_len)
+/* type 6's payload into the pipeline's staging item; -> its end */
+static uint8_t *fill_detect3(uint8_t type, uint32_t t_ms, bool present, float motion_sd,
+                             float dev_sd, int level, int rssi, float rate_hz, unsigned nsub,
+                             float m_max, unsigned shadow_bits,
+                             unsigned np, unsigned n_rx, unsigned n_end, unsigned n_inv,
+                             float mr_max, unsigned pk_q, unsigned pk_bb, unsigned pk_rate,
+                             unsigned pk_len)
 {
-    if (!s_on) {
-        return;
-    }
     rec_detect_t r = {
-        .type = REC_DETECT3, .t_ms = t_ms, .present = present ? 1 : 0,
+        .type = type, .t_ms = t_ms, .present = present ? 1 : 0,
         .level = (int16_t)level, .rssi = (int8_t)rssi, .nsub = (uint16_t)nsub,
         .motion_sd = motion_sd, .dev_sd = dev_sd, .rate_hz = rate_hz,
     };
-    flog_item_t *it = &s_pl_item;
-    uint8_t *p = it->b;
+    uint8_t *p = s_pl_item.b;
     memcpy(p, &r, sizeof(r)); p += sizeof(r);
     memcpy(p, &m_max, 4); p += 4;
     *p++ = (uint8_t)shadow_bits;
@@ -379,8 +377,85 @@ void flog_detect3(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
     *p++ = (uint8_t)pk_q; *p++ = (uint8_t)pk_bb; *p++ = (uint8_t)pk_rate;
     uint16_t len16 = (uint16_t)pk_len;
     memcpy(p, &len16, 2); p += 2;
-    it->n = (uint16_t)(p - it->b);
-    post(it);
+    return p;
+}
+
+void flog_detect3(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
+                  int level, int rssi, float rate_hz, unsigned nsub,
+                  float m_max, unsigned shadow_bits,
+                  unsigned np, unsigned n_rx, unsigned n_end, unsigned n_inv, float mr_max,
+                  unsigned pk_q, unsigned pk_bb, unsigned pk_rate, unsigned pk_len)
+{
+    if (!s_on) {
+        return;
+    }
+    uint8_t *p = fill_detect3(REC_DETECT3, t_ms, present, motion_sd, dev_sd, level, rssi, rate_hz,
+                              nsub, m_max, shadow_bits, np, n_rx, n_end, n_inv, mr_max,
+                              pk_q, pk_bb, pk_rate, pk_len);
+    s_pl_item.n = (uint16_t)(p - s_pl_item.b);
+    post(&s_pl_item);
+}
+
+void flog_detect4(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
+                  int level, int rssi, float rate_hz, unsigned nsub,
+                  float m_max, unsigned shadow_bits,
+                  unsigned np, unsigned n_rx, unsigned n_end, unsigned n_inv, float mr_max,
+                  unsigned pk_q, unsigned pk_bb, unsigned pk_rate, unsigned pk_len,
+                  float ra_L, float ra_S, unsigned ra_bits)
+{
+    if (!s_on) {
+        return;
+    }
+    uint8_t *p = fill_detect3(REC_DETECT4, t_ms, present, motion_sd, dev_sd, level, rssi, rate_hz,
+                              nsub, m_max, shadow_bits, np, n_rx, n_end, n_inv, mr_max,
+                              pk_q, pk_bb, pk_rate, pk_len);
+    memcpy(p, &ra_L, 4); p += 4;
+    memcpy(p, &ra_S, 4); p += 4;
+    *p++ = (uint8_t)ra_bits;
+    s_pl_item.n = (uint16_t)(p - s_pl_item.b);
+    post(&s_pl_item);
+}
+
+void flog_base(uint32_t t_ms, unsigned source, bool ok, unsigned nsub, unsigned n_selected,
+               unsigned channel, float rate_hz, float m_mean, float m_std, float d_mean,
+               float d_std, int rssi_cal, int nf_cal)
+{
+    if (!s_on) {
+        return;
+    }
+    uint8_t *p = s_pl_item.b;
+    *p++ = REC_BASE;
+    memcpy(p, &t_ms, 4); p += 4;
+    *p++ = (uint8_t)source;
+    *p++ = ok ? 1 : 0;
+    uint16_t u16[2] = { (uint16_t)nsub, (uint16_t)n_selected };
+    memcpy(p, u16, 4); p += 4;
+    *p++ = (uint8_t)channel;
+    float f[5] = { rate_hz, m_mean, m_std, d_mean, d_std };
+    memcpy(p, f, sizeof(f)); p += sizeof(f);
+    *p++ = (uint8_t)(int8_t)(rssi_cal < -128 ? -128 : (rssi_cal > 127 ? 127 : rssi_cal));
+    *p++ = (uint8_t)(int8_t)(nf_cal < -128 ? -128 : (nf_cal > 127 ? 127 : nf_cal));
+    s_pl_item.n = (uint16_t)(p - s_pl_item.b);
+    post(&s_pl_item);
+}
+
+void flog_ranch(uint32_t t_ms, uint32_t block_end_unix, unsigned kind, unsigned flags, unsigned n,
+                float level_or_loc, float scale_or_sc, float r_mad, float r_med, float L, float S)
+{
+    if (!s_on) {
+        return;
+    }
+    uint8_t *p = s_pl_item.b;
+    *p++ = REC_RANCH;
+    memcpy(p, &t_ms, 4); p += 4;
+    memcpy(p, &block_end_unix, 4); p += 4;
+    *p++ = (uint8_t)kind;
+    *p++ = (uint8_t)flags;
+    *p++ = (uint8_t)n;
+    float f[6] = { level_or_loc, scale_or_sc, r_mad, r_med, L, S };
+    memcpy(p, f, sizeof(f)); p += sizeof(f);
+    s_pl_item.n = (uint16_t)(p - s_pl_item.b);
+    post(&s_pl_item);
 }
 
 void flog_state(uint32_t t_ms, const char *name, int remaining_s)

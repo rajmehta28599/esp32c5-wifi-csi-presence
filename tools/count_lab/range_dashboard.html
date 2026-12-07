@@ -72,6 +72,19 @@ svg { display: block; }
 .bar > span { display: block; height: 100%; border-radius: 4px; }
 .spark { width: 100%; height: 44px; margin-top: 6px; }
 .spark path { fill: none; stroke-width: 2; }
+/* live field (2026-12-07): zone glow follows the motion score */
+.glow { stroke: none; }
+.pulse { fill: none; stroke-width: 3; animation: pulse 1s ease-out infinite; }
+@keyframes pulse { from { stroke-opacity: .9; stroke-width: 3; } to { stroke-opacity: 0; stroke-width: 22; } }
+.mlbl { font: 700 13px system-ui, sans-serif; text-anchor: middle; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; fill: var(--ink); }
+.mlbl.hot { fill: var(--critical); }
+.field { display: flex; gap: 18px; flex-wrap: wrap; margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--line, #e3e2de); border-radius: 10px; background: var(--surface); }
+.field .f { flex: 1 1 260px; }
+.field .fv { font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; }
+.field .fv.hot { color: var(--critical); }
+.field input { width: 100%; }
+.mchart { width: 100%; height: 90px; display: block; }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; stroke-opacity: .6; } }
 .muted { color: var(--ink2); font-size: 12px; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink2); margin-top: 8px; }
 .legend span { display: inline-flex; gap: 6px; align-items: center; }
@@ -96,6 +109,7 @@ td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line
   </div>
 
   <div id="demo" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:10px;border:2px solid var(--critical);font-weight:700">SYNTHETIC DEMO: invented positions, invented walk-test results. Not your office, not a measurement.</div>
+  <div class="field" id="field" aria-label="Live field: motion now and sensitivity per board"></div>
   <div class="layout">
     <section class="card">
       <h2>Floor plan</h2>
@@ -128,6 +142,44 @@ const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v
 const color = (i) => i < SERIES.length ? css(SERIES[i]) : css("--mute");
 const $ = (id) => document.getElementById(id);
 let state = null, placing = null;
+// sensitivity per board in sigma; shared with the PIR view (same key); this browser only
+const thr = JSON.parse(localStorage.getItem("pirThr") || "[5,5]");
+const T = (i) => thr[i] ?? 5;
+let fieldBuilt = false;
+function setThr(i, v) { thr[i] = Number(v); localStorage.setItem("pirThr", JSON.stringify(thr)); if (state) { drawField(); drawMap(); drawBoards(); } }
+function drawField() {
+  const el = $("field");
+  if (!fieldBuilt) {
+    fieldBuilt = true;
+    el.innerHTML = state.boards.map((b, i) => `<div class="f">
+      <div class="hd"><span class="sw" style="background:${color(i)}"></span><b>${esc(b.name)}</b> · motion now <span class="fv" id="fv${i}">-</span></div>
+      <label for="fs${i}" class="muted">Sensitivity: lights up at <b id="ft${i}">${T(i)}</b> σ · lower = notices movement further away (more false alarms), higher = only close movement</label>
+      <input type="range" id="fs${i}" min="3" max="60" step="1" value="${T(i)}" oninput="setThr(${i}, this.value)">
+    </div>`).join("");
+  }
+  state.boards.forEach((b, i) => {
+    const v = b.motion_now, hot = v != null && v >= T(i);
+    const fv = $("fv" + i); if (!fv) return;
+    fv.textContent = v == null ? "no data" : (hot ? "MOTION " : "quiet ") + v.toFixed(1) + " σ";
+    fv.className = "fv" + (hot ? " hot" : "");
+    $("ft" + i).textContent = T(i);
+  });
+}
+// motion score -> 0..1 on a log scale (0.3 .. 300 sigma)
+const LOGY = (v) => Math.max(0, Math.min(1, (Math.log10(Math.max(v, 0.3)) - Math.log10(0.3)) / 3));
+function mchart(b, i) {
+  const pts = b.motion_hist || [];
+  if (pts.length < 2) return `<div class="muted">motion chart: collecting… (needs lab_server with m_hist)</div>`;
+  const W = 300, H = 90, X = (t) => W + t / 120 * W, Y = (v) => H - 4 - LOGY(v) * (H - 8);
+  const d = pts.map((p, j) => `${j ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("");
+  const ty = Y(T(i));
+  let g = `<rect x="0" y="0" width="${W}" height="${ty}" fill="var(--critical)" opacity=".07"/>`;
+  for (const v of [1, 10, 100]) g += `<line x1="0" x2="${W}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)" stroke-width="1"/><text x="2" y="${Y(v) - 2}" font-size="9" fill="var(--mute)">${v} σ</text>`;
+  g += `<line x1="0" x2="${W}" y1="${ty}" y2="${ty}" stroke="var(--critical)" stroke-dasharray="4 3" stroke-width="1.5"/>`;
+  g += `<path d="${d}" fill="none" stroke="${color(i)}" stroke-width="2"/>`;
+  return `<svg class="mchart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="${esc(b.name)} motion score, last 2 minutes, log scale">${g}</svg>
+    <div class="muted">motion score, last 2 min (log scale) · red dashed = your sensitivity (${T(i)} σ), shaded = would light up</div>`;
+}
 const VERD = { "clear": "--v-clear", "weak": "--v-weak", "not distinguishable today": "--v-none" };
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
@@ -177,10 +229,17 @@ function drawMap() {
   for (let x = 0; x <= L.cols; x++) g += `<line class="gl" x1="${x * S}" y1="0" x2="${x * S}" y2="${H}"/>`;
   for (let y = 0; y <= L.rows; y++) g += `<line class="gl" x1="0" y1="${y * S}" x2="${W}" y2="${y * S}"/>`;
   // model zones and live links
+  const labels = [];
   state.boards.forEach((b, i) => {
     if (!L.ap || !b.cell) return;
     const [ax, ay] = c(L.ap), [bx, by] = c(b.cell);
     const f = fresnel(ax / k, ay / k, bx / k, by / k, state.freq_mhz);
+    const mv = b.ok ? b.motion_now : null, hot = mv != null && mv >= T(i);
+    const op = mv == null ? 0 : Math.min(0.55, 0.04 + 0.5 * Math.min(mv / T(i), 1.2) / 1.2);
+    const ell = `cx="${f.cx * k}" cy="${f.cy * k}" rx="${f.a * k}" ry="${Math.max(f.b * k, 6)}" transform="rotate(${f.ang} ${f.cx * k} ${f.cy * k})"`;
+    g += `<ellipse class="glow" ${ell} fill="${color(i)}" fill-opacity="${op.toFixed(3)}" data-tip="${esc(b.name)}: motion ${mv == null ? "no data" : mv.toFixed(1) + " σ"} (lights up at ${T(i)} σ)"/>`;
+    if (hot) g += `<ellipse class="pulse" ${ell} stroke="${color(i)}"/>`;
+    labels.push(`<text class="mlbl${hot ? " hot" : ""}" x="${f.cx * k}" y="${f.cy * k - Math.max(f.b * k, 6) - 6}">${mv == null ? "no data" : (hot ? "MOTION " : "") + mv.toFixed(1) + " σ"}</text>`);
     g += `<ellipse class="fz" cx="${f.cx * k}" cy="${f.cy * k}" rx="${f.a * k}" ry="${Math.max(f.b * k, 1)}" transform="rotate(${f.ang} ${f.cx * k} ${f.cy * k})" stroke="${color(i)}"/>`;
     const r = b.ratio ?? 1, w = b.ok && b.state.dist != null ? Math.max(2, Math.min(14, 2 + 3 * (r - 1))) : 2;
     g += `<line class="link" x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}" stroke="${color(i)}" stroke-width="${w}" opacity="${b.ok ? 0.85 : 0.3}" data-tip="${esc(b.name)}: live dist ${b.state.dist ?? "-"}, ${b.ratio != null ? b.ratio + "× its quiet level" : "quiet level not known yet"}"/>`;
@@ -207,6 +266,7 @@ function drawMap() {
     const [x, y] = c(b.cell);
     g += `<rect class="dev" x="${x - S * 0.42}" y="${y - S * 0.3}" width="${S * 0.84}" height="${S * 0.6}" rx="5" fill="${color(i)}" data-tip="${esc(b.name)}"/><text class="devlbl" x="${x}" y="${y + 4}">B${i + 1}</text>`;
   });
+  g += labels.join("");
   if (state.demo) g += `<text class="watermark" x="${W / 2}" y="${H / 2}" style="font-size:28px">SYNTHETIC DEMO</text>`;
   else if (!state.measured) g += `<text class="watermark" x="${W / 2}" y="${H - 10}">MODEL + LIVE · NOT MEASURED YET</text>`;
   for (let r = 0; r < L.rows; r++) for (let q = 0; q < L.cols; q++)
@@ -240,13 +300,14 @@ function drawBoards() {
         <div>× quiet<b>${b.ratio != null ? Number(b.ratio).toFixed(2) : "-"}</b></div>
         <div>frame<b>${s.dist_len ? s.dist_len + " B" : "-"}</b></div>
       </div>
+      ${mchart(b, i)}
       <div class="act"><div class="bar"><span style="width:${pct}%;background:${color(i)}"></span></div>${spark(b, i)}</div>
     </div>`;
   }).join("");
 }
 
 function drawLegend() {
-  let h = `<span><i></i>model zone (first Fresnel zone)</span><span><b style="font-weight:600">line width</b> = live disturbance vs quiet</span>`;
+  let h = `<span><b style="font-weight:600">zone fill</b> = motion score now vs your sensitivity; pulsing = above it. It shows WHICH link is disturbed, not where along it</span><span><i></i>model zone (first Fresnel zone)</span><span><b style="font-weight:600">line width</b> = live disturbance vs quiet</span>`;
   if (state.measured) h += `<span><span class="dot" style="background:var(--v-clear)"></span>clear</span><span><span class="dot" style="background:var(--v-weak)"></span>weak</span><span><span class="dot" style="background:var(--v-none)"></span>not distinguishable today</span><span><span class="dot" style="border-style:dashed"></span>one visit only / not enough data</span>`;
   $("legend").innerHTML = h;
   const rows = [];
@@ -260,7 +321,7 @@ async function refresh() {
     const r = await fetch("/api/all", { cache: "no-store" });
     state = await r.json();
     $("demo").style.display = state.demo ? "block" : "none";
-    tools(); drawMap(); drawBoards(); drawLegend();
+    tools(); drawField(); drawMap(); drawBoards(); drawLegend();
     if (!state.layout_ok) $("msg").textContent = "Cannot read the first board's layout: is its lab_server running?";
   } catch (e) { $("msg").textContent = "Dashboard server not reachable: " + e; }
 }

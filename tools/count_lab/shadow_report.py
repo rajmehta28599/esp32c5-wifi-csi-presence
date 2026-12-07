@@ -20,6 +20,13 @@ Per session it reports:
   4. Per N, outside the window (unlabelled; an occupied office by day):
      share of present lines, the delay from each live onset to the first
      line where N is present, and the live episodes N never reported.
+  5. With the D-184 re-anchor shadow ("ra" on the detect lines): per window
+     (the assumed-empty one, the --busy-window, the rest) the present share
+     of the live decision and of ra bit 0 (re-anchored motion + the live
+     static branch), bit 1 (re-anchored motion only) and bit 2 (raw motion
+     only, the control); the self-check "bit 0 == present while L = 0 and
+     S = 1"; and the BASE records and re-anchor anchor / reset / restore
+     events of the log.
 The lines are 2 Hz samples, so delays are to the nearest line (~0.5 s), and
 the shadow shares are approximate (the slow EMA's freeze follows the live
 decision; D-180). None of this is an accuracy: no session is labelled.
@@ -189,6 +196,67 @@ def window_coverage(session, win):
             "newest_share": round(got / (min(b, last) - a), 3)}
 
 
+RA_BITS = (("ra0", "re-anchored motion + static (bit 0)"), ("ra1", "re-anchored motion only (bit 1)"),
+           ("ra2", "raw motion only (bit 2, control)"))
+
+
+def reanchor(session, win, busy_win=None):
+    """D-184: present shares of the live decision and the three "ra" bits
+    per window, the identity self-check, and the BASE / RANCH events.
+    None when no detect line carries an integer "ra" (older firmware, or
+    CSI_REANCHOR_SHADOW off: the keys are null)."""
+    acc = {}                          # window name -> [lines, live, ra0, ra1, ra2]
+    mism = ident = 0
+    base, events = [], []
+    seen = False
+    f = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+    for t, kind, _h, p in cr.iter_records(session):
+        if kind != "JS11":
+            continue
+        st = p.get("state")
+        if st == "base":
+            base.append({"t": f(t), **{k: p.get(k) for k in ("source", "ok", "n_selected", "nsub", "channel",
+                                                            "rate_hz", "m_mean", "m_std", "d_mean", "d_std",
+                                                            "rssi_cal", "nf_cal")}})
+            continue
+        if st == "ranch":
+            if p.get("kind") != "block":
+                e = {"t": f(t), "kind": p.get("kind"), "L": p.get("ra_L"), "S": p.get("ra_S")}
+                if p.get("kind") == "anchor":
+                    e.update(block_end=f(p.get("block_end") or 0), loc=p.get("level"), sc=p.get("scale"),
+                             stale=p.get("stale"), applied=p.get("applied"), n=p.get("n"))
+                else:
+                    e["cause"] = p.get("cause")
+                events.append(e)
+            continue
+        if st != "detect" or not isinstance(p.get("ra"), int):
+            continue
+        seen = True
+        ra, live = p["ra"], 1 if p.get("present") else 0
+        if p.get("ra_L") == 0 and p.get("ra_S") == 1:
+            ident += 1
+            mism += (ra & 1) != live
+        if in_window(t, win):
+            name = "empty"
+        elif busy_win is not None and in_window(t, busy_win):
+            name = "busy"
+        else:
+            name = "other"
+        a = acc.setdefault(name, [0, 0, 0, 0, 0])
+        a[0] += 1
+        a[1] += live
+        for i in range(3):
+            a[2 + i] += (ra >> i) & 1
+    if not seen and not base and not events:
+        return None
+    shares = {}
+    for name, a in acc.items():
+        shares[name] = {"lines": a[0], "live": round(a[1] / a[0], 4),
+                        **{k: round(a[2 + i] / a[0], 4) for i, (k, _) in enumerate(RA_BITS)}}
+    return {"lines": sum(a[0] for a in acc.values()), "identity_lines": ident,
+            "bit0_mismatch_identity": mism, "shares": shares, "base": base, "events": events}
+
+
 def analyse(session, win):
     rows = []
     for t, kind, _h, p in cr.iter_records(session):
@@ -198,6 +266,7 @@ def analyse(session, win):
     res["occupancy"] = occupancy(session, win, BUSY_WIN[0])
     res["false_alarms"] = false_alarms(session, win)
     res["coverage"] = window_coverage(session, win)
+    res["reanchor"] = reanchor(session, win, BUSY_WIN[0])
     if not rows:
         res["error"] = "no detect lines with \"sh\" (log not from a CSI_MOTION_SHADOW build)"
         return res
@@ -274,6 +343,44 @@ def analyse(session, win):
     return res
 
 
+def reanchor_markdown(ra, window):
+    if not ra:
+        return []
+    f = lambda v: "-" if v is None else f"{v * 100:.1f} %"
+    out = ["", "**Re-anchor shadow (D-184, log only)**: present share per window; "
+           "never an accuracy (nothing is labelled).",
+           f"- self-check: ra bit 0 != present on **{ra['bit0_mismatch_identity']}** of "
+           f"{ra['identity_lines']} lines with L = 0, S = 1 (must be 0: the firmware is "
+           f"meant to re-sync bit 0 with the live state when L/S return to 0/1)"]
+    names = {"empty": f"{window} (assumed empty)", "busy": "busy window (assumed occupied)",
+             "other": "rest of the log"}
+    if ra["shares"]:
+        out += ["", "| window | lines | live present | " + " | ".join(t for _, t in RA_BITS) + " |",
+                "|---|---|---|---|---|---|"]
+        for k in ("empty", "busy", "other"):
+            sh = ra["shares"].get(k)
+            if sh:
+                out.append(f"| {names[k]} | {sh['lines']} | {f(sh['live'])} | "
+                           + " | ".join(f(sh[b]) for b, _ in RA_BITS) + " |")
+    for b in ra["base"]:
+        src = "calibrated" if b["source"] == 1 else "stored, accepted"
+        rf = "" if b["rssi_cal"] is None else f", phase B rssi {b['rssi_cal']}, noise floor {b['nf_cal']}"
+        out.append(f"- BASE {b['t']} ({src}{'' if b['ok'] else ', NOT OK'}): {b['n_selected']}/{b['nsub']} "
+                   f"subcarriers, ch {b['channel']}, {b['rate_hz']} Hz, M {b['m_mean']} +/- {b['m_std']}, "
+                   f"D {b['d_mean']} +/- {b['d_std']}{rf}")
+    for e in ra["events"]:
+        if e["kind"] == "anchor":
+            out.append(f"- re-anchor {e['t']}: blocks to {e['block_end']}, loc {e['loc']:+.2f}, sc {e['sc']:.2f}, "
+                       f"{'stale, APPLIED in the shadow' if e['applied'] else 'fits, identity'}: "
+                       f"L {e['L']:+.2f}, S {e['S']:.2f}")
+        else:
+            why = ", ".join(e.get("cause") or []) or "-"
+            out.append(f"- re-anchor {e['kind']} {e['t']} ({why}): L {e['L']:+.2f}, S {e['S']:.2f}")
+    if not ra["base"] and not ra["events"]:
+        out.append("- no BASE record and no re-anchor event in this log")
+    return out
+
+
 def to_markdown(results, window):
     out = []
     for r in results:
@@ -335,6 +442,7 @@ def to_markdown(results, window):
                        f"**{dg['onset_peaks_flagged']}**; raw peak median {dg['onset_peak_mr_median']} sigma, "
                        f"p90 {dg['onset_peak_mr_p90']} (one packet needs ~33 sigma raw to move the "
                        "smoothed value 5 sigma)")
+        out.extend(reanchor_markdown(r.get("reanchor"), window))
         out.append("")
         out.append(f"| N | present in {window} (assumed empty) | episodes there | present outside | "
                    "live episodes outside | missed by N | onset delay median / p90 (s) |")

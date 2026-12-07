@@ -951,7 +951,7 @@ function flushRaw() {
 const CSV_FIELDS = ["host_time", "t_ms", "state", "present", "motion_sd", "dev_sd", "level", "rssi",
   "rate_hz", "nsub", "remaining_s", "count", "count_src", "person", "person_dist", "person_votes",
   "vitals", "br_bpm", "br_conf", "hr_bpm_exp", "hr_conf", "session", "hf", "proc_ms_max", "dropped",
-  "vitals_of", "activity", "activity_s", "episode_s", "agc", "fft", "gain_chg", "fw", "m_max", "sh", "np", "n_rx", "n_end", "n_inv", "mr_max", "pk_q", "pk_bb", "pk_rate", "pk_len", "kind", "ev", "line"];
+  "vitals_of", "activity", "activity_s", "episode_s", "agc", "fft", "gain_chg", "fw", "m_max", "sh", "np", "n_rx", "n_end", "n_inv", "mr_max", "pk_q", "pk_bb", "pk_rate", "pk_len", "ra_L", "ra_S", "ra", "kind", "ev", "line"];
 function isoLocal(t) {
   const d = new Date(t * 1000);
   const p = (n, w) => String(Math.abs(n)).padStart(w || 2, "0");

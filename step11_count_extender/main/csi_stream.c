@@ -36,7 +36,7 @@ static const char *TAG = "stream";
 
 #define CS11_TASK_STACK     4096
 #define CS11_TASK_PRIO      3          /* below the detector (4)            */
-#define CS11_JSON_MAX       512        /* = main.c json_emit's line buffer */
+#define CS11_JSON_MAX       640        /* = main.c json_emit's line buffer (512 until D-184) */
 
 typedef struct {
     cs11_hdr_t h;

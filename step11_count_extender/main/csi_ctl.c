@@ -19,6 +19,7 @@
 #include "lwip/sockets.h"
 #include "nvs.h"
 #include "csi_ctl.h"
+#include "rgb_led.h"
 #include "csi_flog.h"
 
 static const char *TAG = "ctl";
@@ -210,19 +211,38 @@ static void cmd_status(int fd)
     char elf[65];
     flog_dl_hex(d->app_elf_sha256, 32, elf);
     int64_t left = s_unconfirmed ? (s_confirm_by - esp_timer_get_time()) / 1000000 : 0;
-    char *b = malloc(1024);
+    /* D-184 keys after "stack" (append-only; null when not known) */
+    char tail[320];
+    int t = st.base_ok
+        ? snprintf(tail, sizeof(tail), ",\"base_m_mean\":%.4f,\"base_m_std\":%.4f,\"base_d_mean\":%.4f,"
+                   "\"base_d_std\":%.4f,\"base_nsel\":%u", st.base_m_mean, st.base_m_std,
+                   st.base_d_mean, st.base_d_std, st.base_nsel)
+        : snprintf(tail, sizeof(tail), ",\"base_m_mean\":null,\"base_m_std\":null,\"base_d_mean\":null,"
+                   "\"base_d_std\":null,\"base_nsel\":null");
+    if (t > 0 && t < (int)sizeof(tail)) {
+        if (st.ra_on) {
+            snprintf(tail + t, sizeof(tail) - (size_t)t, ",\"ra_L\":%.2f,\"ra_S\":%.2f,\"ra_t\":%" PRId64,
+                     st.ra_L, st.ra_S, st.ra_t);
+        } else {
+            snprintf(tail + t, sizeof(tail) - (size_t)t, ",\"ra_L\":null,\"ra_S\":null,\"ra_t\":null");
+        }
+    } else {
+        tail[0] = 0;
+    }
+    /* 1024 until 2026-12-07; the client reads at most 2048 per line */
+    char *b = malloc(1536);
     if (!b) {
         reply(fd, "ERR", "out of memory");
         return;
     }
-    int n = snprintf(b, 1024,
+    int n = snprintf(b, 1536,
         "OK {\"ctl\":1,\"version\":\"%.31s\",\"elf\":\"%s\",\"slot\":\"%s\",\"slot_size\":%" PRIu32 ","
         "\"unconfirmed\":%d,\"confirm_left_s\":%d,\"uptime_s\":%" PRIu32 ",\"reset\":%d,\"clock\":%" PRId64 ","
         "\"phase\":\"%s\",\"remaining_s\":%d,\"busy\":%d,\"csi\":%d,\"present\":%d,\"motion_sd\":%.2f,"
         "\"dev_sd\":%.2f,\"nsub\":%u,\"rssi\":%d,\"rate_hz\":%.1f,\"heap\":%" PRIu32 ",\"heap_min\":%" PRIu32 ","
         "\"log_on\":%d,\"log_sectors\":%" PRIu32 ",\"log_seq\":%" PRIu32 ",\"log_lost\":%" PRIu32 ","
         "\"log_errors\":%" PRIu32 ",\"cal_at\":%" PRId64 ",\"cal_until\":%" PRId64 ",\"cal_last\":%" PRId64 ","
-        "\"cal_result\":\"%s\",\"stack\":%u}\n",
+        "\"cal_result\":\"%s\",\"stack\":%u%s}\n",
         d->version, elf, run->label, nxt ? nxt->size : 0,
         s_unconfirmed ? 1 : 0, (int)(left > 0 ? left : 0),
         (uint32_t)(esp_timer_get_time() / 1000000), (int)esp_reset_reason(),
@@ -230,8 +250,8 @@ static void cmd_status(int fd)
         st.phase, st.remaining_s, st.busy, st.csi, st.present, st.motion_sd, st.dev_sd, st.nsub,
         st.rssi, st.rate_hz, esp_get_free_heap_size(), esp_get_minimum_free_heap_size(),
         fl.on, fl.sectors, fl.seq, fl.lost, fl.errors, at, until, last,
-        RES[res < 4 ? res : 0], (unsigned)uxTaskGetStackHighWaterMark(NULL));
-    if (n > 0 && n < 1024) {
+        RES[res < 4 ? res : 0], (unsigned)uxTaskGetStackHighWaterMark(NULL), tail);
+    if (n > 0 && n < 1536) {
         flog_dl_send(fd, b, (size_t)n);
     } else {
         reply(fd, "ERR", "status too long");
@@ -505,6 +525,14 @@ bool ctl_command(int fd, char *line, const char *nonce, const char *mac, psa_key
         return true;
     } else if (strncmp(body, "cal ", 4) == 0) {
         cmd_cal(fd, body + 4);
+    } else if (strncmp(body, "led ", 4) == 0) {
+        /* "led <flashes> <seconds>": flash the RGB LED (D-186); 0 0 stops */
+        int n = -1, sec = -1;
+        char extra;
+        int rc = sscanf(body + 4, "%d %d %c", &n, &sec, &extra) == 2 ? rgb_led_identify(n, sec) : -1;
+        if (rc == 0)       reply(fd, "OK", "{}");
+        else if (rc == -2) reply(fd, "ERR", "this firmware has no RGB LED (CSI_RGB_LED_GPIO -1)");
+        else               reply(fd, "ERR", "usage: led <flashes 0-9> <seconds 0-300>");
     } else if (strncmp(body, "fw ", 3) == 0) {
         return cmd_fw(fd, body + 3, nonce, cnonce, mac, key, who);
     } else {

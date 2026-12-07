@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walk test - does each board see you?</title>
+<style>
+:root { --bg: #0b0d10; --panel: #14161a; --ink: #eeeeea; --ink2: #b9b8b0; --line: #2f2f2c; --acc: #7fd6e8; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 980px; margin: 0 auto; padding: 14px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+h1 { font-size: 19px; margin: 0 0 6px; }
+.muted { color: var(--ink2); font-size: 13px; }
+.btn { background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; font: inherit; cursor: pointer; }
+.btn.go { border-color: #2f6b3a; color: #7fdc8f; font-weight: 700; }
+#cue { font-size: 34px; font-weight: 700; line-height: 1.2; min-height: 84px; }
+#left { font-size: 64px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.kind-walk { color: #f0b35a; } .kind-still, .kind-sit { color: #7fd6e8; } .kind-move { color: #b9b8b0; }
+.bars { display: grid; grid-template-columns: 70px 1fr 70px; gap: 6px 10px; align-items: center; margin-top: 8px; }
+.bar { height: 16px; background: #1d2025; border-radius: 4px; overflow: hidden; }
+.bar > div { height: 100%; border-radius: 4px; }
+.prog { height: 6px; background: #1d2025; border-radius: 3px; overflow: hidden; margin-top: 8px; }
+.prog > div { height: 100%; background: var(--acc); }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.clear { color: #7fdc8f; font-weight: 700; } .partly { color: #f0b35a; font-weight: 700; } .no { color: #eb6263; font-weight: 700; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <h1>Walk test <span class="muted">· about 4½ minutes · does each board see YOU, and how fast?</span></h1>
+    <div class="muted">You stand still and walk in short turns at each board (3 times each). Your walking is compared with your standing still at the same spot,
+      so other people moving in the room count against both. <b>Do not touch the boards or their cables.</b> The page speaks every step, so you can leave the laptop.
+      Board spots are named by the identify flashes (1 flash / 2 flashes): if you do not know which is which, run <code>board_ctl.py identify</code> first.</div>
+    <div style="margin-top:10px"><button class="btn go" id="start">Start (8 s to get ready)</button> <button class="btn" id="cancel">Cancel</button>
+      <label class="muted"><input type="checkbox" id="speak" checked> speak the steps</label>
+      <a class="btn" href="/central" style="text-decoration:none">Central</a></div>
+  </div>
+  <div class="card">
+    <div id="cue" class="muted">Press Start.</div>
+    <div><span id="left"></span> <span id="next" class="muted"></span></div>
+    <div class="prog"><div id="prog" style="width:0%"></div></div>
+    <div class="bars" id="bars"></div>
+    <div class="muted" style="margin-top:4px">Bars: each board's motion score right now (log scale, 1 to 300). One value per second.</div>
+  </div>
+  <div class="card" id="res" hidden></div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const COL = ["#338ced", "#e76624"];
+let lastSaid = "";
+function say(t) {
+  if (!$("speak").checked || !("speechSynthesis" in window) || t === lastSaid) return;
+  lastSaid = t; speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(t));
+}
+const LOG = (v) => v == null ? 0 : Math.max(0, Math.min(1, Math.log10(Math.max(1, v)) / Math.log10(300)));
+function bars(live, names) {
+  $("bars").innerHTML = (names || []).map((n, i) => `<div>${esc(n)}</div><div class="bar"><div style="width:${(LOG(live[i]) * 100).toFixed(1)}%;background:${COL[i % 2]}"></div></div><div>${live[i] == null ? "-" : live[i].toFixed(1)}</div>`).join("");
+}
+const fmt = (v) => v == null ? "-" : v.toFixed(1);
+function verdictCls(v) { return v === "clear" ? "clear" : v === "partly" ? "partly" : "no"; }
+function result(st) {
+  const r = st.result;
+  const spotName = (s) => `spot ${s + 1} (${s + 1} flash${s ? "es" : ""})`;
+  let h = `<h1>Result</h1><div class="muted">${esc(r.note)}</div>`;
+  r.boards.forEach((b, i) => {
+    const o = b.at_own_spot;
+    h += `<h1 style="margin-top:12px;font-size:16px;color:${COL[i % 2]}">${esc(r.names[i])}</h1>`;
+    h += `<table><tr><th>you at</th><th>sees your walking?</th><th>walk &gt; still (pairs)</th><th>P(walk second &gt; still second)</th><th>walk median</th><th>still median / p90</th><th>suggested level</th><th>reacts after</th><th>lets go after</th></tr>`;
+    [o, ...b.at_other_spot].forEach((d) => {
+      if (!d) return;
+      h += `<tr><td>${spotName(d.spot)}</td><td class="${verdictCls(d.verdict)}">${esc(d.verdict)}</td><td>${d.pairs_clear} of ${d.pairs}</td><td>${d.p_walk_above_still == null ? "-" : Math.round(d.p_walk_above_still * 100) + " %"}</td>` +
+        `<td>${fmt(d.walk_median)}</td><td>${fmt(d.still_median)} / ${fmt(d.still_p90)}</td><td>${d.suggested_level == null ? "none (overlap)" : d.suggested_level}</td>` +
+        `<td>${d.react_s.length ? d.react_s.map((x) => x == null ? "never" : x + " s").join(", ") : "-"}</td><td>${d.release_s.length ? d.release_s.map((x) => x == null ? "not within 15 s" : x + " s").join(", ") : "-"}</td></tr>`;
+    });
+    h += `</table><div class="muted">Sitting at your desk: median ${fmt(b.sit_median)}, p90 ${fmt(b.sit_p90)} · missing seconds ${b.missing_s} · learned level now ${r.learned_levels && r.learned_levels[i] != null ? r.learned_levels[i] : "-"}</div>`;
+  });
+  h += `<div class="muted" style="margin-top:8px">Saved: ${esc(st.file)}. "Suggested level" = halfway between your standing-still p90 and your walking median at that board; set it on the PIR view or /central to see only clear walking (fitted on this run: check it on the next one). Reaction and release times are whole seconds.</div>`;
+  $("res").innerHTML = h; $("res").hidden = false;
+}
+let doneShown = 0;
+async function tick() {
+  let st; try { st = await (await fetch("/api/walktest", { cache: "no-store" })).json(); } catch (e) { $("cue").textContent = "server not reachable"; return; }
+  bars(st.live || [], st.names);
+  const pct = st.total_s ? Math.min(100, 100 * st.elapsed_s / st.total_s) : 0;
+  $("prog").style.width = pct.toFixed(1) + "%";
+  if (st.state === "idle") { $("cue").textContent = "Press Start."; $("left").textContent = ""; $("next").textContent = ""; return; }
+  if (st.state === "cancelled") { $("cue").textContent = "Cancelled."; $("left").textContent = ""; $("next").textContent = ""; return; }
+  if (st.state === "ready") { $("cue").innerHTML = `Get ready: <span class="kind-${st.next.kind}">${esc(st.next.text)}</span>`; $("left").textContent = Math.ceil(st.left_s); $("next").textContent = ""; say("Get ready. " + st.next.text); return; }
+  if (st.state === "running") {
+    $("cue").innerHTML = `<span class="kind-${st.current.kind}">${esc(st.current.text)}</span>`;
+    $("left").textContent = Math.ceil(st.left_s);
+    $("next").textContent = st.next ? "next: " + st.next.text : "last step";
+    say(st.current.text);
+    return;
+  }
+  if (st.state === "scoring") { $("cue").textContent = "Done. Scoring…"; $("left").textContent = ""; $("next").textContent = ""; say("Done. Thank you."); return; }
+  if (st.state === "done") {
+    $("cue").textContent = "Done."; $("left").textContent = ""; $("next").textContent = "";
+    if (doneShown !== st.result.started) { result(st); doneShown = st.result.started; }
+  }
+}
+$("start").onclick = async () => {
+  const r = await fetch("/api/walktest/start", { method: "POST" }); const j = await r.json();
+  if (!r.ok) { $("cue").textContent = j.error || "cannot start"; return; }
+  $("res").hidden = true; lastSaid = ""; tick();
+};
+$("cancel").onclick = async () => { await fetch("/api/walktest/cancel", { method: "POST" }); speechSynthesis && speechSynthesis.cancel(); tick(); };
+setInterval(tick, 500); tick();
+</script>
+</body>
+</html>

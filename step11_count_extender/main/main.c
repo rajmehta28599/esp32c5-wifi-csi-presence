@@ -53,7 +53,11 @@
  *    invalid; "mr_max": the largest raw (unsmoothed) M in sigma; "pk_q",
  *    "pk_bb","pk_rate","pk_len": that packet's quality bits (1 rx_state,
  *    2 rxend, 4 estimate invalid), cur_bb_format, rate, sig_len. All null
- *    unless CSI_MOTION_SHADOW.
+ *    unless CSI_MOTION_SHADOW. Then (D-184) "ra_L","ra_S","ra": the
+ *    nightly re-anchor's offset and scale and three shadow decisions on
+ *    z = (motion_sd - L) / S (bit 0 with the static branch, bit 1 motion
+ *    only, bit 2 un-anchored motion only); null unless
+ *    CSI_REANCHOR_SHADOW. Log only (reanchor.h).
  *
  *  STATUS LINE (every 10 s)
  *    stream: sent N dropped M subscriber ip:port|none (...) | detector fed X
@@ -67,6 +71,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <inttypes.h>
+#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -98,6 +103,8 @@
 #include "csi_stream.h"
 #include "csi_flog.h"
 #include "csi_ctl.h"
+#include "rgb_led.h"
+#include "reanchor.h"
 
 static const char *TAG = "csi-human";
 
@@ -132,6 +139,7 @@ typedef struct {
     uint8_t  q;          /* D-181 quality bits Q_*, 0 = nothing flagged   */
     uint8_t  bb;         /* rx_ctrl.cur_bb_format                         */
     uint8_t  rate;       /* rx_ctrl.rate                                  */
+    int8_t   nf;         /* rx_ctrl.noise_floor (D-184 BASE record only)  */
     uint16_t sig_len;    /* rx_ctrl.sig_len                               */
     int8_t   buf[CSI_MAX_CSI_BYTES];
 } csi_raw_t;
@@ -166,6 +174,9 @@ static uint32_t s_a_n = 0;
 
 static double s_m_mean, s_m_m2, s_d_mean, s_d_m2;
 static uint32_t s_b_n = 0;
+/* D-184: mean RSSI and noise floor over phase B, for the BASE record only */
+static int32_t  s_b_rssi_sum, s_b_nf_sum;
+static uint32_t s_b_rf_n;
 
 /* ------------------------------------------------------------------ */
 /*  Who sent a frame (Step 11)                                         */
@@ -280,6 +291,7 @@ static void csi_rx_callback(void *ctx, wifi_csi_info_t *info)
         r.q       = q;
         r.bb      = (uint8_t)info->rx_ctrl.cur_bb_format;
         r.rate    = (uint8_t)info->rx_ctrl.rate;
+        r.nf      = (int8_t)info->rx_ctrl.noise_floor;
         r.sig_len = (uint16_t)info->rx_ctrl.sig_len;
         memcpy(r.buf, info->buf, info->len);
         if (xQueueSend(s_raw_q, &r, 0) != pdTRUE) {
@@ -522,11 +534,12 @@ static const char *phase_name(phase_t p)
 /* "fw" on the detect line: the app version (at most 16 characters) and the
  * first 4 bytes of the ELF SHA-256, so a lab recording names the image
  * that made it. Built once; '"' and '\\' are replaced, so it is safe inside
- * a JSON string. Line buffer 512 bytes (2026-12-02; 384 on 12-01, 256
- * before): the worst detect line, every float at the widest %.2f a float
- * can print (43 chars), a 25-char fw and the D-180/D-181 keys, is about
- * 460 characters (test: tools count_lab TestFlogExport); with |sigma| <
- * 1e6 about 310. csi_stream.c CS11_JSON_MAX matches. */
+ * a JSON string. Line buffer 640 bytes (2026-12-07, D-184; 512 on 12-02,
+ * 384 on 12-01, 256 before): the worst detect line, every float at the
+ * widest %.2f a float can print (43 chars), a 25-char fw and the
+ * D-180/D-181 keys, is 497 characters, 529 with the D-184 keys (L and S
+ * are clipped) (test: tools count_lab TestFlogExport); with |sigma| < 1e6
+ * about 364. csi_stream.c CS11_JSON_MAX matches. */
 static char s_fw[32];
 
 static void fw_init(void)
@@ -543,7 +556,7 @@ static void fw_init(void)
 static void json_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void json_emit(const char *fmt, ...)
 {
-    char line[512];
+    char line[640];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -630,6 +643,207 @@ static void status_log(void)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Baseline visibility and the nightly re-anchor shadow (D-184,       */
+/*  2026-12-07). Log only: nothing here feeds "present", the LED or    */
+/*  the stream.                                                        */
+/*                                                                     */
+/*  BASE (flash record type 8, console line): the active baseline's    */
+/*  numbers, after every calibration (source 1, with the mean RSSI and */
+/*  noise floor of phase B) and when a stored one is accepted (source  */
+/*  0; also after a re-lock). Until now they reached only the console. */
+/*                                                                     */
+/*  Re-anchor (CONFIG_CSI_REANCHOR_SHADOW, reanchor.h): fed once per   */
+/*  detect line with the un-anchored motion_sd as the line prints it   */
+/*  (2 decimals); per packet main.c computes                           */
+/*  z = (m_sigma - L) / S and three shadow decisions with the live     */
+/*  thresholds and hold, logged as "ra" bits:                          */
+/*    bit 0  re-anchored motion OR the live static branch (a complete  */
+/*           candidate detector; equals "present" while L=0, S=1:      */
+/*           ra_sync_identity when an event returns L/S to 0/1)        */
+/*    bit 1  re-anchored motion only                                   */
+/*    bit 2  un-anchored motion only (the study's control)             */
+/*  L, S, the date used and a tag of the baseline (its exact m_mean    */
+/*  and m_std) are kept in NVS namespace "csiranc", written only at an */
+/*  anchor event (at most once a night), restored only for the same    */
+/*  baseline. The "csi"/"baseline" blob is never touched.              */
+/* ------------------------------------------------------------------ */
+/* The baseline of the last BASE record, for the "status" command: one
+ * calibration's numbers, never a mix (PH_SELECT already rewrites
+ * s_base.n_selected while the old m/d numbers stay until PH_SAVE; review
+ * 2026-12-07). */
+static struct {
+    bool     ok;                          /* a BASE record with m_std > 0  */
+    float    m_mean, m_std, d_mean, d_std;
+    unsigned nsel;
+} s_base_rec;
+
+static void base_record(unsigned source, bool ok, int rssi_cal, int nf_cal)
+{
+    s_base_rec.ok     = s_base.m_std > 0.0f;
+    s_base_rec.m_mean = s_base.m_mean;
+    s_base_rec.m_std  = s_base.m_std;
+    s_base_rec.d_mean = s_base.d_mean;
+    s_base_rec.d_std  = s_base.d_std;
+    s_base_rec.nsel   = s_base.n_selected;
+    uint32_t t_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    flog_base(t_ms, source, ok, s_base.nsub, s_base.n_selected, s_base.channel, s_base.rate_hz,
+              s_base.m_mean, s_base.m_std, s_base.d_mean, s_base.d_std, rssi_cal, nf_cal);
+    ESP_LOGI(TAG, "BASE %s%s: %u/%u subcarriers, ch %u, %.1f Hz, M %.4f +/- %.4f, D %.4f +/- %.4f, "
+                  "rssi %d, noise floor %d (127 = not known)",
+             source ? "calibrated" : "stored baseline accepted", ok ? "" : " (NOT OK)",
+             s_base.n_selected, s_base.nsub, s_base.channel, s_base.rate_hz,
+             s_base.m_mean, s_base.m_std, s_base.d_mean, s_base.d_std, rssi_cal, nf_cal);
+}
+
+#if CONFIG_CSI_REANCHOR_SHADOW
+static int64_t unix_now(void)
+{
+    time_t t = time(NULL);
+    return t > 1700000000 ? (int64_t)t : 0;     /* 0 = SNTP has not run */
+}
+
+#define RA_K 3
+static ranch_t  s_ra;
+static bool     s_ra_motion[RA_K], s_ra_present[RA_K];
+static int64_t  s_ra_last[RA_K];
+
+#define RANCH_NVS_NS    "csiranc"
+#define RANCH_NVS_KEY   "state"
+#define RANCH_NVS_MAGIC 0x31414152u      /* "RAA1" */
+typedef struct {
+    uint32_t magic;
+    float    L, S;
+    int32_t  used_day;                   /* local day number of the anchor */
+    int64_t  t_anchor;                   /* unix s, block end              */
+    float    tag_m_mean, tag_m_std;      /* the baseline it belongs to     */
+} ranch_nvs_t;
+_Static_assert(sizeof(ranch_nvs_t) == 32, "csiranc/state blob is 32 bytes");
+
+static void ra_init(void)
+{
+    ranch_cfg_t c = { .utc_offset_min = CONFIG_CSI_LOCAL_UTC_OFFSET_MIN,
+                      .period_ms = CONFIG_CSI_JSON_PERIOD_MS,
+                      .s_ref = CONFIG_CSI_REANCHOR_S_REF_X1000 / 1000.0f };
+    ranch_init(&s_ra, &c);
+}
+
+static void ra_shadow_reset(void)
+{
+    memset(s_ra_motion, 0, sizeof(s_ra_motion));
+    memset(s_ra_present, 0, sizeof(s_ra_present));
+    memset(s_ra_last, 0, sizeof(s_ra_last));
+}
+
+/* After an event set L/S back to 0/1 while detecting (a fitting anchor, an
+ * nsub change): slot 0 takes the live detector's state and slot 1 slot 2's,
+ * so from the next packet on bit 0 == "present" and bit 1 == bit 2 exactly,
+ * as the self-check expects (review 2026-12-07). Without this the old
+ * hysteresis/hold state could differ for up to the hold time, or longer while
+ * motion sits between the release and trigger thresholds. Reads the live
+ * variables; writes only the shadow's. */
+static void ra_sync_identity(bool motion_flag, int64_t last_trigger, bool present)
+{
+    s_ra_motion[0]  = motion_flag;
+    s_ra_last[0]    = last_trigger;
+    s_ra_present[0] = present;
+    s_ra_motion[1]  = s_ra_motion[2];
+    s_ra_last[1]    = s_ra_last[2];
+    s_ra_present[1] = s_ra_present[2];
+}
+
+/* per packet: the live rule (hysteresis, static branch, hold) on z */
+static void ra_step(float m_sigma, bool static_flag, int64_t now)
+{
+    float z = ranch_z(&s_ra, m_sigma);
+    const float in[RA_K] = { z, z, m_sigma };
+    for (unsigned i = 0; i < RA_K; i++) {
+        if (!s_ra_motion[i] && in[i] >= THR_MOTION)        s_ra_motion[i] = true;
+        else if (s_ra_motion[i] && in[i] < THR_RELEASE)    s_ra_motion[i] = false;
+        bool trig = s_ra_motion[i] || (i == 0 && static_flag);
+        if (trig) s_ra_last[i] = now;
+        s_ra_present[i] = trig || (s_ra_present[i] && s_ra_last[i] &&
+                                   (now - s_ra_last[i]) / 1000 < CONFIG_CSI_PRESENCE_HOLD_MS);
+    }
+}
+
+#if CONFIG_CSI_JSON_PERIOD_MS > 0
+static unsigned ra_take(void)
+{
+    unsigned bits = 0;
+    for (unsigned i = 0; i < RA_K; i++) bits |= s_ra_present[i] ? (1u << i) : 0u;
+    return bits;
+}
+#endif
+
+static void ra_store(void)
+{
+    ranch_nvs_t v = { .magic = RANCH_NVS_MAGIC, .L = s_ra.L, .S = s_ra.S, .used_day = s_ra.used_day,
+                      .t_anchor = s_ra.t_anchor, .tag_m_mean = s_base.m_mean, .tag_m_std = s_base.m_std };
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(RANCH_NVS_NS, NVS_READWRITE, &h);
+    if (e == ESP_OK) {
+        e = nvs_set_blob(h, RANCH_NVS_KEY, &v, sizeof(v));
+        if (e == ESP_OK) e = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "re-anchor state not stored: %s", esp_err_to_name(e));
+    }
+}
+
+/* every queued event -> flash record type 9 + a console line */
+static void ra_events(void)
+{
+    static const char *const KIND[] = { "block", "ANCHOR", "reset", "restored" };
+    ranch_ev_t e;
+    while (ranch_poll(&s_ra, &e)) {
+        uint32_t t_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        flog_ranch(t_ms, (uint32_t)e.block_end, e.kind, e.flags, e.n, e.level, e.scale,
+                   e.r_mad, e.r_med, e.L, e.S);
+        ESP_LOGI(TAG, "re-anchor %s: end %" PRId64 ", flags 0x%02x, n %u, level %.2f, scale %.2f, "
+                      "r_mad %.2f, r_med %.2f -> L %.2f, S %.2f (log only)",
+                 KIND[e.kind < 4 ? e.kind : 0], e.block_end, e.flags, e.n, e.level, e.scale,
+                 e.r_mad, e.r_med, e.L, e.S);
+        if (e.kind == RANCH_EV_ANCHOR) {
+            ra_store();
+        }
+    }
+}
+
+/* once per boot, when the stored baseline is accepted: restore L/S if
+ * they were computed on exactly this baseline; else forget them */
+static void ra_load(void)
+{
+    ranch_nvs_t v;
+    size_t sz = sizeof(v);
+    nvs_handle_t h;
+    if (nvs_open(RANCH_NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;                                 /* nothing stored yet */
+    }
+    esp_err_t e = nvs_get_blob(h, RANCH_NVS_KEY, &v, &sz);
+    nvs_close(h);
+    if (e != ESP_OK) {
+        return;
+    }
+    bool same = sz == sizeof(v) && v.magic == RANCH_NVS_MAGIC &&
+                memcmp(&v.tag_m_mean, &s_base.m_mean, sizeof(float)) == 0 &&
+                memcmp(&v.tag_m_std, &s_base.m_std, sizeof(float)) == 0;
+    if (same && ranch_restore(&s_ra, v.L, v.S, v.used_day, v.t_anchor, unix_now())) {
+        ra_events();
+        return;
+    }
+    ESP_LOGW(TAG, "re-anchor state in NVS belongs to another baseline - erased");
+    if (nvs_open(RANCH_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, RANCH_NVS_KEY);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+#else
+static inline void ra_shadow_reset(void) { }
+#endif
+
+/* ------------------------------------------------------------------ */
 /*  Shadow motion debounce (CONFIG_CSI_MOTION_SHADOW, 2026-12-01)       */
 /*                                                                     */
 /*  Log-only. For each N in SH_N the decision the live detector would  */
@@ -670,6 +884,7 @@ static void diag_step(const csi_raw_t *r, float raw_sigma)
 
 static void shadow_reset(void)
 {
+    ra_shadow_reset();
     s_sh_run = 0;
     memset(s_sh_motion, 0, sizeof(s_sh_motion));
     memset(s_sh_present, 0, sizeof(s_sh_present));
@@ -736,6 +951,10 @@ static void pipeline_task(void *arg)
     int64_t next_human = esp_timer_get_time() + 250000;
     int64_t next_log   = esp_timer_get_time() + 1000000;
     int64_t next_status = esp_timer_get_time() + 10000000;   /* Step 11 */
+#if CONFIG_CSI_REANCHOR_SHADOW
+    ra_init();
+    bool ra_loaded = false;
+#endif
 
     while (1) {
         /* ---- recalibrate on a long button press ----
@@ -833,6 +1052,13 @@ static void pipeline_task(void *arg)
                     alpha_slow = 1.0f - expf(-1.0f / (rate_hz * TAU_SLOW_S));
                     ESP_LOGW(TAG, "baseline OK (%u subcarriers, %.1f Hz) - settling then detecting",
                              s_base.n_selected, rate_hz);
+                    base_record(0, true, 127, 127);          /* D-184, log only */
+#if CONFIG_CSI_REANCHOR_SHADOW
+                    if (!ra_loaded) {
+                        ra_loaded = true;
+                        ra_load();
+                    }
+#endif
                     phase = PH_SETTLE;
                 } else {
                     if (!s_have_baseline) {
@@ -931,6 +1157,8 @@ static void pipeline_task(void *arg)
         float elapsed = (esp_timer_get_time() - phase_start) / 1e6f;
         int   nsub    = s_locked_nsub;
 
+        if (phase != PH_DETECT) rgb_led_show(RGB_CAL);       /* D-186, display only */
+
         switch (phase) {
 
         /* ================= PH_LEAVE ================= */
@@ -1003,6 +1231,8 @@ static void pipeline_task(void *arg)
             }
             s_m_mean = s_m_m2 = s_d_mean = s_d_m2 = 0;
             s_b_n = 0;
+            s_b_rssi_sum = s_b_nf_sum = 0;
+            s_b_rf_n = 0;
             phase = PH_B;
             phase_start = esp_timer_get_time();
             phase_packets = 0;
@@ -1032,6 +1262,9 @@ static void pipeline_task(void *arg)
                 double e2 = live_d - s_d_mean;
                 s_d_mean += e2 / s_b_n; s_d_m2 += e2 * (live_d - s_d_mean);
             }
+            s_b_rssi_sum += r.rssi;          /* D-184: BASE record only */
+            s_b_nf_sum   += r.nf;
+            s_b_rf_n++;
             if (elapsed >= CONFIG_CSI_CAL_PHASE_B_S) {
                 phase = PH_SAVE;
             }
@@ -1074,7 +1307,17 @@ static void pipeline_task(void *arg)
             if (s_base.m_std <= 0.0f) {
                 ESP_LOGE(TAG, "m_std is zero - calibration did not see enough packets.");
             }
-            ctl_cal_done(err == ESP_OK && s_base.m_std > 0.0f && s_base.n_selected >= 8);
+            bool cal_ok = err == ESP_OK && s_base.m_std > 0.0f && s_base.n_selected >= 8;
+            ctl_cal_done(cal_ok);
+            /* D-184, log only: the new baseline's numbers, and the shadow
+             * re-anchor starts again from L = 0, S = 1. */
+            base_record(1, cal_ok,
+                        s_b_rf_n ? (int)lroundf((float)s_b_rssi_sum / (float)s_b_rf_n) : 127,
+                        s_b_rf_n ? (int)lroundf((float)s_b_nf_sum / (float)s_b_rf_n) : 127);
+#if CONFIG_CSI_REANCHOR_SHADOW
+            ranch_reset(&s_ra, unix_now());
+            ra_events();
+#endif
 
             live_init = false;
             phase = PH_DETECT;
@@ -1138,6 +1381,9 @@ static void pipeline_task(void *arg)
             shadow_step(m_sigma, static_flag, now);
             diag_step(&r, (s_base.m_std > 0) ? (M - s_base.m_mean) / s_base.m_std : 0.0f);
 #endif
+#if CONFIG_CSI_REANCHOR_SHADOW
+            ra_step(m_sigma, static_flag, now);       /* D-184, log only */
+#endif
 
             if (new_present != present) {
                 present = new_present;
@@ -1149,6 +1395,7 @@ static void pipeline_task(void *arg)
                 ESP_LOGW(TAG, ">>> %s  (motion %.1f sd, deviation %.1f sd)",
                          present ? "HUMAN DETECTED" : "room clear", m_sigma, d_sigma);
             }
+            rgb_led_show(motion_flag ? RGB_MOTION : present ? RGB_STILL : RGB_EMPTY);   /* D-186 */
 
             int level = (int)(m_sigma * 100.0f / THR_MOTION);
             if (level < 0)   level = 0;
@@ -1171,12 +1418,44 @@ static void pipeline_task(void *arg)
                  * previous line, per quality bit, the max raw (unsmoothed)
                  * M in sigma and that packet's q / bb_format / rate /
                  * sig_len. Logged only. */
+#if CONFIG_CSI_REANCHOR_SHADOW
+                /* D-184 keys after "pk_len" (append-only): the L and S this
+                 * line's re-anchored decisions used, and the "ra" bits.
+                 * L is clipped to [-4, 6] and S to [0.5, 2] (reanchor.c),
+                 * so they add at most 32 characters. */
+                float ra_L = s_ra.L, ra_S = s_ra.S;
+                unsigned ra = ra_take();
                 json_emit("{\"t_ms\":%" PRIu32 ",\"state\":\"detect\",\"present\":%d,"
                           "\"motion_sd\":%.2f,\"dev_sd\":%.2f,\"level\":%d,"
                           "\"rssi\":%d,\"rate_hz\":%.1f,\"nsub\":%u,\"fw\":\"%s\","
                           "\"m_max\":%.2f,\"sh\":%u,\"np\":%u,\"n_rx\":%u,\"n_end\":%u,"
                           "\"n_inv\":%u,\"mr_max\":%.2f,\"pk_q\":%u,\"pk_bb\":%u,"
-                          "\"pk_rate\":%u,\"pk_len\":%u}",
+                          "\"pk_rate\":%u,\"pk_len\":%u,\"ra_L\":%.2f,\"ra_S\":%.2f,\"ra\":%u}",
+                          (uint32_t)(now / 1000), present ? 1 : 0,
+                          m_sigma, d_sigma, level, r.rssi, rate_hz, s_base.n_selected, s_fw,
+                          m_max, sh, pd.np, pd.n_rx, pd.n_end, pd.n_inv, pd.mr,
+                          pd.pk_q, pd.pk_bb, pd.pk_rate, pd.pk_len, ra_L, ra_S, ra);
+                flog_detect4((uint32_t)(now / 1000), present, m_sigma, d_sigma, level,
+                             r.rssi, rate_hz, s_base.n_selected, m_max, sh,
+                             pd.np, pd.n_rx, pd.n_end, pd.n_inv, pd.mr,
+                             pd.pk_q, pd.pk_bb, pd.pk_rate, pd.pk_len, ra_L, ra_S, ra);
+                /* after the line: an anchor found now applies from the
+                 * next packet on. The module sees motion_sd as this line
+                 * prints it (2 decimals, ranch_round2), so a replay of the
+                 * exported lines sees the same values; the per-packet z
+                 * uses the unrounded m_sigma. */
+                ranch_feed(&s_ra, unix_now(), ranch_round2(m_sigma), s_base.n_selected);
+                ra_events();
+                if (s_ra.L == 0.0f && s_ra.S == 1.0f && (ra_L != 0.0f || ra_S != 1.0f)) {
+                    ra_sync_identity(motion_flag, last_trigger, present);
+                }
+#else
+                json_emit("{\"t_ms\":%" PRIu32 ",\"state\":\"detect\",\"present\":%d,"
+                          "\"motion_sd\":%.2f,\"dev_sd\":%.2f,\"level\":%d,"
+                          "\"rssi\":%d,\"rate_hz\":%.1f,\"nsub\":%u,\"fw\":\"%s\","
+                          "\"m_max\":%.2f,\"sh\":%u,\"np\":%u,\"n_rx\":%u,\"n_end\":%u,"
+                          "\"n_inv\":%u,\"mr_max\":%.2f,\"pk_q\":%u,\"pk_bb\":%u,"
+                          "\"pk_rate\":%u,\"pk_len\":%u,\"ra_L\":null,\"ra_S\":null,\"ra\":null}",
                           (uint32_t)(now / 1000), present ? 1 : 0,
                           m_sigma, d_sigma, level, r.rssi, rate_hz, s_base.n_selected, s_fw,
                           m_max, sh, pd.np, pd.n_rx, pd.n_end, pd.n_inv, pd.mr,
@@ -1185,15 +1464,17 @@ static void pipeline_task(void *arg)
                              r.rssi, rate_hz, s_base.n_selected, m_max, sh,
                              pd.np, pd.n_rx, pd.n_end, pd.n_inv, pd.mr,
                              pd.pk_q, pd.pk_bb, pd.pk_rate, pd.pk_len);
+#endif
 #else
-                /* The D-180 keys as null: the key set never depends on
-                 * Kconfig (ARCHITECTURE §7.1 item 3). */
+                /* The D-180, D-181 and D-184 keys as null: the key set
+                 * never depends on Kconfig (ARCHITECTURE §7.1 item 3). */
                 json_emit("{\"t_ms\":%" PRIu32 ",\"state\":\"detect\",\"present\":%d,"
                           "\"motion_sd\":%.2f,\"dev_sd\":%.2f,\"level\":%d,"
                           "\"rssi\":%d,\"rate_hz\":%.1f,\"nsub\":%u,\"fw\":\"%s\","
                           "\"m_max\":null,\"sh\":null,\"np\":null,\"n_rx\":null,"
                           "\"n_end\":null,\"n_inv\":null,\"mr_max\":null,\"pk_q\":null,"
-                          "\"pk_bb\":null,\"pk_rate\":null,\"pk_len\":null}",
+                          "\"pk_bb\":null,\"pk_rate\":null,\"pk_len\":null,\"ra_L\":null,"
+                          "\"ra_S\":null,\"ra\":null}",
                           (uint32_t)(now / 1000), present ? 1 : 0,
                           m_sigma, d_sigma, level, r.rssi, rate_hz, s_base.n_selected, s_fw);
                 flog_detect((uint32_t)(now / 1000), present, m_sigma, d_sigma, level,
@@ -1268,6 +1549,16 @@ periodic:
                 .motion_sd = det && s_base.m_std > 0 ? (live_m - s_base.m_mean) / s_base.m_std : 0.0f,
                 .dev_sd = det && s_base.d_std > 0 ? (live_d - s_base.d_mean) / s_base.d_std : 0.0f,
                 .rate_hz = rate_hz, .rssi = accepted ? r.rssi : 0, .nsub = s_base.n_selected,
+                /* D-184: the baseline of the last BASE record (none before
+                 * the first one; during a calibration still the previous
+                 * one, whole; "busy" says a calibration is running) */
+                .base_ok = s_base_rec.ok,
+                .base_m_mean = s_base_rec.m_mean, .base_m_std = s_base_rec.m_std,
+                .base_d_mean = s_base_rec.d_mean, .base_d_std = s_base_rec.d_std,
+                .base_nsel = s_base_rec.nsel,
+#if CONFIG_CSI_REANCHOR_SHADOW
+                .ra_on = true, .ra_L = s_ra.L, .ra_S = s_ra.S, .ra_t = s_ra.t_anchor,
+#endif
             });
 #endif
             if (phase != PH_DETECT) {
@@ -1894,6 +2185,7 @@ void app_main(void)
 
     led_init();
     led_set(false);
+    rgb_led_init();                    /* D-186; no-op unless CSI_RGB_LED_GPIO >= 0 */
     button_init();
 
     s_raw_q = xQueueCreate(CSI_QUEUE_LEN, sizeof(csi_raw_t));

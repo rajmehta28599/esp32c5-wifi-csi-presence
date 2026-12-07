@@ -11,7 +11,9 @@
  *       proof = HMAC-SHA256(key, "CL11CTL1|<nonce>|<cnonce>|<mac>|<body>")
  *   board: DENIED\n (after 1 s), or OK <json>\n, or ERR <reason>\n
  * Bodies:
- *   status
+ *   status                        one JSON object; keys append-only (since
+ *                                 D-184: base_m_mean, base_m_std, base_d_mean,
+ *                                 base_d_std, base_nsel, ra_L, ra_S, ra_t)
  *   confirm                       keep the firmware that is running
  *   reboot                        (unconfirmed firmware then rolls back)
  *   cal <at> <until>              Unix times: calibrate once, from <at> on,
@@ -63,6 +65,15 @@ typedef struct {
     float       motion_sd, dev_sd, rate_hz;
     int         rssi;
     unsigned    nsub;
+    /* D-184 (log only): the baseline of the last BASE record (the one in
+     * use; during a calibration still the previous one, whole) and the
+     * re-anchor shadow */
+    bool        base_ok;        /* false = no baseline yet: printed as null */
+    float       base_m_mean, base_m_std, base_d_mean, base_d_std;
+    unsigned    base_nsel;
+    bool        ra_on;          /* CSI_REANCHOR_SHADOW: false = null        */
+    float       ra_L, ra_S;
+    int64_t     ra_t;           /* unix s of the last anchor, 0 = none      */
 } ctl_state_t;
 void ctl_set_state(const ctl_state_t *s);      /* once a second            */
 

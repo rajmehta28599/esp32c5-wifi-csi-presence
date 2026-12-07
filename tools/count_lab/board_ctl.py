@@ -216,6 +216,7 @@ def describe(st, now=None):
            f"up {up // 3600} h {up % 3600 // 60} min, rssi {st['rssi']}, free heap {st['heap'] // 1024} KB",
            f"log {'on' if st['log_on'] else 'OFF'}, {st['log_sectors']} sectors, "
            f"lost {st['log_lost']}, errors {st['log_errors']}"]
+    out.append(baseline_line(st))
     if not st["clock"]:
         out.append("NO CLOCK (SNTP has not answered)")
     elif abs(st["clock"] - now) > 30:
@@ -229,6 +230,25 @@ def describe(st, now=None):
     out.append(f"next calibration {clock(st['cal_at'])} (not after {clock(st['cal_until'])})"
                if st["cal_at"] else "no calibration scheduled")
     return out
+
+
+def baseline_line(st):
+    """D-184 status keys: the baseline of the board's last BASE record (the
+    one it detects with; during a calibration still the previous one) and
+    the re-anchor shadow (log only). Firmware before D-184 does not send
+    them."""
+    if "base_m_mean" not in st:
+        return "baseline numbers: not reported by this firmware (before D-184)"
+    if st["base_m_mean"] is None:
+        text = "baseline: none yet"
+    else:
+        text = (f"baseline{' (the previous one: calibrating now)' if st.get('busy') else ''} "
+                f"M {st['base_m_mean']:.4f} +/- {st['base_m_std']:.4f}, "
+                f"D {st['base_d_mean']:.4f} +/- {st['base_d_std']:.4f}, {st['base_nsel']} subcarriers")
+    if st.get("ra_L") is None:
+        return text + "; re-anchor shadow off"
+    last = clock(st["ra_t"]) if st.get("ra_t") else "none yet"
+    return text + (f"; re-anchor shadow L {st['ra_L']:+.2f} S {st['ra_S']:.2f} (log only; last anchor {last})")
 
 
 # ---- commands ------------------------------------------------------------
@@ -294,6 +314,37 @@ def do_reboot(a, key, boards):
         except FetchError as e:
             print(f"{name}: {e}")
             rc = 1
+    return rc
+
+
+def flashes_for(name, index):
+    """b1 -> 1, b2 -> 2 (the digits in the name), else its place in the list."""
+    m = re.search(r"\d+", name)
+    n = int(m.group()) if m else index + 1
+    return n if 1 <= n <= 9 else index % 9 + 1
+
+
+def do_identify(a, key, boards):
+    """Flash each board's RGB LED its number of times (D-186), one board
+    after the other unless --together."""
+    rc = 0
+    for i, (name, host, mac) in enumerate(boards):
+        n = 0 if a.off else flashes_for(name, i)
+        try:
+            command(locate(host, mac), a.port, key, f"led {n} {a.seconds}", mac)
+        except FetchError as e:
+            msg = str(e)
+            if "unknown command" in msg:
+                msg = "its firmware has no LED control (needs the D-186 image)"
+            print(f"{name}: {msg}")
+            rc = 1
+            continue
+        if a.off:
+            print(f"{name}: LED back to the detector's colour")
+            continue
+        print(f"{name}: flashing WHITE {n} time{'s' if n > 1 else ''}, pause, repeat, for {a.seconds} s")
+        if not a.together and i < len(boards) - 1:
+            time.sleep(a.seconds)
     return rc
 
 
@@ -433,6 +484,12 @@ def main(argv=None):
     p.set_defaults(fn=do_upload)
     p = sub.add_parser("reboot", parents=[common], help="restart")
     p.set_defaults(fn=do_reboot)
+    p = sub.add_parser("identify", parents=[common],
+                       help="flash the RGB LED: board 1 once, board 2 twice (D-186 firmware)")
+    p.add_argument("--seconds", type=int, default=20, help="per board (max 300)")
+    p.add_argument("--together", action="store_true", help="all boards at once")
+    p.add_argument("--off", action="store_true", help="stop flashing now")
+    p.set_defaults(fn=do_identify)
     a = ap.parse_args(argv)
     try:
         return a.fn(a, load_key(a.key_file), pick_boards(a))

@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PIR view - ESP32-C5 Wi-Fi motion</title>
+<style>
+/* Same tokens as presence_dashboard.html (validated there); status red only
+   for "motion", always with an icon and a word. */
+.viz-root {
+  --page: #f6f6f4; --surface-1: #ffffff; --line: #e3e2de; --grid: #eeede9;
+  --text-primary: #191919; --text-secondary: #666666; --mute: #8a8984;
+  --series-1: #257de0; --series-2: #f47230;
+  --critical: #dc3c3d; --critical-bg: rgba(220,60,61,.10);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    --page: #0f0f0f; --surface-1: #191919; --line: #2f2f2c; --grid: #262624;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --mute: #7d7c77;
+    --series-1: #338ced; --series-2: #e76624;
+    --critical: #eb6263; --critical-bg: rgba(235,98,99,.16);
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  --page: #0f0f0f; --surface-1: #191919; --line: #2f2f2c; --grid: #262624;
+  --text-primary: #efefef; --text-secondary: #9c9c9c; --mute: #7d7c77;
+  --series-1: #338ced; --series-2: #e76624;
+  --critical: #eb6263; --critical-bg: rgba(235,98,99,.16);
+}
+html, body { margin: 0; }
+.viz-root { background: var(--page); color: var(--text-primary); min-height: 100vh;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 20px 24px; box-sizing: border-box; }
+h1 { font-size: 20px; margin: 0; }
+.sub { color: var(--text-secondary); font-size: 13px; }
+.top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.tbtn { background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; margin-left: 6px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-top: 18px; }
+.tile { background: var(--surface-1); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
+.tile.motion { border-color: var(--critical); background: var(--critical-bg); }
+.tile.unknown { border-style: dashed; }
+.name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.state { font-size: 44px; font-weight: 750; letter-spacing: .5px; margin: 10px 0 2px; display: flex; align-items: center; gap: 14px; }
+.lamp { width: 30px; height: 30px; border-radius: 50%; border: 3px solid var(--mute); box-sizing: border-box; flex: none; }
+.motion .lamp { background: var(--critical); border-color: var(--critical); box-shadow: 0 0 0 6px var(--critical-bg); }
+.motion .state { color: var(--critical); }
+.unknown .state { color: var(--mute); }
+.meta { color: var(--text-secondary); font-size: 13px; min-height: 19px; }
+.strip { margin-top: 12px; position: relative; }
+.strip svg { width: 100%; height: 44px; display: block; overflow: visible; }
+.axis { display: flex; justify-content: space-between; color: var(--mute); font-size: 11px; margin-top: 2px; }
+.room .state { font-size: 56px; }
+.rssi { font-size: 15px; margin: 2px 0 4px; }
+.sens { margin-top: 10px; font-size: 13px; color: var(--text-secondary); }
+.sens input { width: 100%; accent-color: var(--text-secondary); }
+.sens b { color: var(--text-primary); font-size: 15px; }
+.rssi b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; font-size: 12px; display: none;
+  box-shadow: 0 2px 10px rgba(0,0,0,.12); z-index: 5; }
+.note { color: var(--text-secondary); font-size: 13px; margin-top: 18px; max-width: 980px; }
+table { border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+td, th { padding: 3px 10px 3px 0; text-align: left; color: var(--text-secondary); }
+th { color: var(--text-primary); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <div class="top">
+    <div>
+      <h1>PIR view</h1>
+      <div class="sub">ESP32-C5 Wi-Fi motion, used like a PIR sensor · <span id="clock">-</span></div>
+    </div>
+    <div>
+      <button class="tbtn" id="soundBtn" aria-pressed="false">Sound off</button>
+      <button class="tbtn" id="themeBtn">Theme</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="tile room" id="room">
+      <div class="name">Room (any board)</div>
+      <div class="state"><span class="lamp" aria-hidden="true"></span><span id="roomTxt">-</span></div>
+      <div class="meta" id="roomMeta"></div>
+    </div>
+  </div>
+  <div class="grid" id="boards"></div>
+
+  <div class="note">
+    <b>Rule:</b> <span id="rule">-</span>.
+    Like a PIR, this shows <b>movement only</b>: a person sitting still drops out after the hold
+    (the presence dashboard's still-person branch is not used here). The board's calibration decides
+    what "5 σ" means; a calibration that does not fit shows motion in an empty room
+    (board 2 on 2026-12-07). Not an accuracy: nothing here has been compared with a reference yet.
+    <table id="tbl" aria-label="per-board numbers"></table>
+  </div>
+  <div class="tip" id="tip"></div>
+</div>
+<script>
+"use strict";
+{ const q = new URLSearchParams(location.search).get("theme"); if (q === "dark" || q === "light") document.documentElement.setAttribute("data-theme", q); }
+document.getElementById("themeBtn").onclick = () => {
+  const r = document.documentElement, cur = r.getAttribute("data-theme");
+  const isDark = cur ? cur === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  r.setAttribute("data-theme", isDark ? "light" : "dark");
+};
+const $ = (id) => document.getElementById(id);
+const COLORS = ["var(--series-1)", "var(--series-2)"];
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let sound = false, audio = null, prevRoom = null;
+// per-board sensitivity (sigma), kept in this browser only; the board is not changed
+const thr = JSON.parse(localStorage.getItem("pirThr") || "[5,5]");
+function setThr(i, v) { thr[i] = Number(v); localStorage.setItem("pirThr", JSON.stringify(thr)); const el = document.getElementById("thrv" + i); if (el) el.textContent = v; }
+let built = false;
+$("soundBtn").onclick = () => {
+  sound = !sound;
+  $("soundBtn").textContent = sound ? "Sound on" : "Sound off";
+  $("soundBtn").setAttribute("aria-pressed", String(sound));
+  if (sound && !audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+};
+function beep() {
+  if (!sound || !audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.frequency.value = 880; g.gain.value = 0.08;
+  o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + 0.12);
+}
+function ago(s) { return s == null ? "never in the last 2 min" : s < 1 ? "now" : s < 90 ? `${Math.round(s)} s ago` : `${Math.round(s / 60)} min ago`; }
+
+function strip(b, i, S) {
+  const W = 1000, H = 44, x = (age) => W + (age / S) * W;     // age <= 0
+  let g = `<line x1="0" x2="${W}" y1="${H - 1}" y2="${H - 1}" stroke="var(--line)" stroke-width="1"/>`;
+  for (const a of [-120, -90, -60, -30]) if (-a <= S) g += `<line x1="${x(a)}" x2="${x(a)}" y1="0" y2="${H}" stroke="var(--grid)" stroke-width="1"/>`;
+  for (const a of b.events) {
+    const X = x(a);
+    g += `<rect x="${X - 1}" y="6" width="2" height="${H - 8}" rx="1" fill="${COLORS[i % 2]}"/>`;
+    g += `<rect x="${X - 6}" y="0" width="12" height="${H}" fill="transparent" data-tip="${esc(b.name)}: motion ${Math.round(-a)} s ago"/>`;
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(b.name)}: ${b.events.length} motion readings in the last 2 minutes">${g}</svg>
+    <div class="axis"><span>-2 min</span><span>-1 min</span><span>now</span></div>`;
+}
+
+async function refresh() {
+  let j;
+  try { j = await (await fetch("/api/pir?thr=" + thr.join(","), { cache: "no-store" })).json(); }
+  catch (e) { $("roomTxt").textContent = "NO DATA"; $("room").className = "tile room unknown"; $("roomMeta").textContent = "dashboard not reachable"; return; }
+  $("clock").textContent = new Date(j.now * 1000).toLocaleTimeString();
+  $("rule").textContent = `motion when a board's motion score reaches its sensitivity setting (firmware default ${j.threshold} σ), held ${j.hold_s} s after the last such reading (every 0.5 s line counts)`;
+  const room = j.room === "motion" ? "MOTION" : j.room === "still" ? "NO MOTION" : "NO DATA";
+  $("room").className = "tile room" + (j.room === "motion" ? " motion" : j.room === "unknown" ? " unknown" : "");
+  $("roomTxt").textContent = room;
+  const lastAll = j.boards.map((b) => b.last_motion_age).filter((v) => v != null);
+  $("roomMeta").textContent = j.room === "unknown" ? "at least one board has no fresh data" :
+    `last motion ${ago(lastAll.length ? Math.min(...lastAll) : null)}`;
+  if (j.room === "motion" && prevRoom !== "motion") beep();
+  prevRoom = j.room;
+  if (!built) {
+    built = true;
+    $("boards").innerHTML = j.boards.map((b, i) => `<div class="tile" id="tile${i}"><div id="body${i}"></div>
+      <div class="sens"><label for="thr${i}">Sensitivity: motion at <b id="thrv${i}">${thr[i] ?? 5}</b> σ or more ·
+        lower reaches further (more false alarms), higher only close movement</label>
+        <input type="range" id="thr${i}" min="3" max="60" step="1" value="${thr[i] ?? 5}" oninput="setThr(${i}, this.value)"></div></div>`).join("");
+  }
+  j.boards.forEach((b, i) => {
+    const st = !b.fresh ? "NO DATA" : b.motion ? "MOTION" : "NO MOTION";
+    const cls = !b.fresh ? " unknown" : b.motion ? " motion" : "";
+    $("tile" + i).className = "tile" + cls;
+    $("body" + i).innerHTML = `
+      <div class="name"><span class="sw" style="background:${COLORS[i % 2]}"></span>${esc(b.name)}</div>
+      <div class="state"><span class="lamp" aria-hidden="true"></span>${st}</div>
+      <div class="rssi">Wi-Fi signal <b>${b.rssi == null ? "-" : b.rssi + " dBm"}</b><span class="sub"> (average ${b.rssi_avg == null ? "-" : b.rssi_avg.toFixed(1)}) · cover this board with your hand: this number drops</span></div>
+      <div class="meta">${b.fresh ? `last motion ${ago(b.last_motion_age)} · peak now ${b.peak_5s == null ? "-" : b.peak_5s.toFixed(1) + " σ"}` : "no detect line for more than 5 s"}</div>
+      <div class="strip">${strip(b, i, j.strip_s)}</div>`;
+  });
+  $("tbl").innerHTML = `<tr><th>board</th><th>state</th><th>last motion</th><th>peak, last 5 s</th><th>motion readings, 2 min</th><th>readings, 2 min</th></tr>` +
+    j.boards.map((b) => `<tr><td>${esc(b.name)}</td><td>${!b.fresh ? "no data" : b.motion ? "motion" : "no motion"}</td><td>${ago(b.last_motion_age)}</td><td>${b.peak_5s == null ? "-" : b.peak_5s.toFixed(1) + " σ"}</td><td>${b.events.length}</td><td>${b.lines}</td></tr>`).join("");
+}
+document.addEventListener("mousemove", (e) => {
+  const t = e.target.closest && e.target.closest("[data-tip]"), tip = $("tip");
+  if (!t) { tip.style.display = "none"; return; }
+  tip.textContent = t.getAttribute("data-tip");
+  tip.style.display = "block"; tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 12) + "px";
+});
+refresh(); setInterval(refresh, 500);
+</script>
+</body>
+</html>

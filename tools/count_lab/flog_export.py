@@ -18,7 +18,12 @@ OUT_DIR gets csi.bin, meta.json, labels.jsonl and layout.json in the
 lab_server.py format (csi_record.py reads them), so js11_to_log.py and
 session_score.py work on it. JS11 lines are rebuilt from the compact DETECT
 / STATE records with the firmware's own printf formats, so they read as the
-board printed them. The CS11 frames are SPARSE (one per
+board printed them. Since D-184 (2026-12-07) record types 8 (BASE: the
+baseline's numbers at a calibration or when a stored one is accepted) and 9
+(RANCH: re-anchor shadow events) become JS11 lines with "state" "base" and
+"ranch"; the board never prints these as JSON (only as console text), and
+their keys are listed in base_json / ranch_json. Readers that keep only
+"state":"detect" lines are not affected. The CS11 frames are SPARSE (one per
 CSI_FLASH_LOG_CSI_PERIOD_MS, default 10 s): enough for per-subcarrier
 statistics, NOT a replay of the detector and NOT input for range_map.py.
 
@@ -48,6 +53,12 @@ assert HDR_SIZE == 64
 DETECT_FMT = "<IBhbHfff"            # after the type byte
 assert struct.calcsize(DETECT_FMT) == 22
 REC_DETECT, REC_STATE, REC_CS11, REC_BOOT, REC_DETECT2, REC_DETECT3 = 1, 2, 3, 4, 5, 6
+REC_DETECT4, REC_BASE, REC_RANCH = 7, 8, 9          # D-184 (2026-12-07)
+BASE_FMT = "<IBBHHBfffffbb"         # after the type byte (csi_flog.h type 8)
+assert struct.calcsize(BASE_FMT) == 33
+RANCH_FMT = "<IIBBBffffff"          # after the type byte (csi_flog.h type 9)
+assert struct.calcsize(RANCH_FMT) == 35
+RANCH_KINDS = {0: "block", 1: "anchor", 2: "reset", 3: "restore"}
 RESET_REASONS = {0: "UNKNOWN", 1: "POWERON", 2: "EXT", 3: "SW", 4: "PANIC",
                  5: "INT_WDT", 6: "TASK_WDT", 7: "WDT", 8: "DEEPSLEEP",
                  9: "BROWNOUT", 10: "SDIO", 11: "USB", 12: "JTAG",
@@ -81,6 +92,47 @@ def detect3_json(t_ms, present, level, rssi, nsub, motion, dev, rate, fw, m_max,
         (',"np":%u,"n_rx":%u,"n_end":%u,"n_inv":%u,"mr_max":%.2f,"pk_q":%u,"pk_bb":%u,'
          '"pk_rate":%u,"pk_len":%u}' % (np_, n_rx, n_end, n_inv, mr_max, pk_q, pk_bb, pk_rate,
                                        pk_len))
+
+
+def detect4_json(t_ms, present, level, rssi, nsub, motion, dev, rate, fw, m_max, sh,
+                 np_, n_rx, n_end, n_inv, mr_max, pk_q, pk_bb, pk_rate, pk_len, ra_l, ra_s, ra):
+    # main.c D-184: the D-181 line + ',"ra_L":%.2f,"ra_S":%.2f,"ra":%u'
+    return detect3_json(t_ms, present, level, rssi, nsub, motion, dev, rate, fw, m_max, sh,
+                        np_, n_rx, n_end, n_inv, mr_max, pk_q, pk_bb, pk_rate, pk_len)[:-1] + \
+        ',"ra_L":%.2f,"ra_S":%.2f,"ra":%u}' % (ra_l, ra_s, ra)
+
+
+def _num(x):
+    """A float32 for an event line: 7 significant digits; null if not finite."""
+    x = f32(x)
+    return float("%.7g" % x) if x == x and abs(x) != float("inf") else None
+
+
+def base_json(pl):
+    """Type 8 BASE -> a JS11 line with state "base". The board never prints
+    this line; it is the record's content (the console has its own text)."""
+    (t_ms, source, ok, nsub, nsel, ch, rate, m_mean, m_std, d_mean, d_std,
+     rssi, nf) = struct.unpack(BASE_FMT, pl[:33])
+    return json.dumps({"t_ms": t_ms, "state": "base", "source": source, "ok": ok, "nsub": nsub,
+                       "n_selected": nsel, "channel": ch, "rate_hz": _num(rate),
+                       "m_mean": _num(m_mean), "m_std": _num(m_std), "d_mean": _num(d_mean),
+                       "d_std": _num(d_std), "rssi_cal": None if rssi == 127 else rssi,
+                       "nf_cal": None if nf == 127 else nf}, separators=(",", ":"))
+
+
+def ranch_json(pl):
+    """Type 9 RANCH -> a JS11 line with state "ranch" (D-184 re-anchor event)."""
+    (t_ms, end, kind, flags, n, level, scale, r_mad, r_med, ra_l, ra_s) = struct.unpack(RANCH_FMT, pl[:35])
+    d = {"t_ms": t_ms, "state": "ranch", "kind": RANCH_KINDS.get(kind, str(kind)), "flags": flags,
+         "n": n, "block_end": end}
+    if kind in (0, 1):
+        d.update(quiet=bool(flags & 1), in_window=bool(flags & 2), stale=bool(flags & 4),
+                 applied=bool(flags & 8), kept=bool(flags & 16) if kind == 0 else True,
+                 level=_num(level), scale=_num(scale), r_mad=_num(r_mad), r_med=_num(r_med))
+    else:
+        d.update(cause=[w for b, w in ((1, "calibration"), (2, "nsub"), (4, "clock")) if flags & b])
+    d.update(ra_L=_num(ra_l), ra_S=_num(ra_s))
+    return json.dumps(d, separators=(",", ":"))
 
 
 def state_json(t_ms, name, remaining):
@@ -201,6 +253,8 @@ def main(argv=None):
                  " - give --anchor BOOT:T_MS:UNIX_S (from a UDP probe before the"
                  " board was unplugged) or drop those sectors")
 
+    # base / ranch / unknown appear only when present, so a log of types 1-6
+    # exports byte for byte as before D-184 (meta.json included)
     recs, boot_info, counts = [], [], {"detect": 0, "state": 0, "cs11": 0, "boot": 0}
     for s in sectors:
         off = offs[s["boot"]]
@@ -225,6 +279,24 @@ def main(argv=None):
                                   f32(m_max), sh, np_, n_rx, n_end, n_inv, f32(mr), pq, pbb, prate, plen)
                 recs.append(((t_ms * 1000 + off) / 1e6, b"JS11" + js.encode()))
                 counts["detect"] += 1
+            elif typ == REC_DETECT4:
+                t_ms, pres, lvl, rssi, nsub, mo, dv, rate = struct.unpack(DETECT_FMT, pl[:22])
+                m_max, sh = struct.unpack("<fB", pl[22:27])
+                np_, n_rx, n_end, n_inv, mr, pq, pbb, prate, plen = struct.unpack("<HHHHfBBBH", pl[27:44])
+                ra_l, ra_s, ra = struct.unpack("<ffB", pl[44:53])
+                js = detect4_json(t_ms, pres, lvl, rssi, nsub, f32(mo), f32(dv), f32(rate), s["fw"],
+                                  f32(m_max), sh, np_, n_rx, n_end, n_inv, f32(mr), pq, pbb, prate, plen,
+                                  f32(ra_l), f32(ra_s), ra)
+                recs.append(((t_ms * 1000 + off) / 1e6, b"JS11" + js.encode()))
+                counts["detect"] += 1
+            elif typ == REC_BASE:
+                t_ms = struct.unpack("<I", pl[:4])[0]
+                recs.append(((t_ms * 1000 + off) / 1e6, b"JS11" + base_json(pl).encode()))
+                counts["base"] = counts.get("base", 0) + 1
+            elif typ == REC_RANCH:
+                t_ms = struct.unpack("<I", pl[:4])[0]
+                recs.append(((t_ms * 1000 + off) / 1e6, b"JS11" + ranch_json(pl).encode()))
+                counts["ranch"] = counts.get("ranch", 0) + 1
             elif typ == REC_STATE:
                 t_ms, rem, n = struct.unpack("<IiB", pl[:9])
                 js = state_json(t_ms, pl[9:9 + n].decode("ascii", "replace"), rem)
@@ -240,6 +312,11 @@ def main(argv=None):
                                       reset=RESET_REASONS.get(rr, str(rr)),
                                       sector_t=(s["t_us"] + off) / 1e6))
                 counts["boot"] += 1
+            else:
+                counts["unknown"] = counts.get("unknown", 0) + 1   # a newer firmware's record
+    if counts.get("unknown"):
+        print(f"warning: {counts['unknown']} record(s) of a type this exporter does not know "
+              "were skipped (a newer firmware?)", file=sys.stderr)
     recs.sort(key=lambda r: r[0])
     t0, t1 = recs[0][0], recs[-1][0]
 

@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D field - ESP32-C5 Wi-Fi sensing</title>
+<style>
+:root { --bg: #0b0d10; --panel: rgba(20,22,26,.86); --ink: #eeeeea; --ink2: #b9b8b0; --mute: #8a8984;
+  --b1: #338ced; --b2: #e76624; --ap: #f0efec; --hot: #eb6263; --line: #2f2f2c; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+canvas:active { cursor: grabbing; }
+.panel { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+#top { left: 14px; top: 14px; max-width: 420px; }
+#top h1 { font-size: 17px; margin: 0 0 2px; }
+#top .sub { color: var(--ink2); font-size: 12px; }
+#boards { right: 14px; top: 14px; width: 330px; }
+.bd { padding: 8px 0; border-top: 1px solid var(--line); }
+.bd:first-child { border-top: 0; padding-top: 0; }
+.bn { display: flex; align-items: center; gap: 8px; font-weight: 650; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.big { font-size: 24px; font-weight: 750; font-variant-numeric: tabular-nums; margin: 2px 0; }
+.big.hot { color: var(--hot); }
+.muted { color: var(--ink2); font-size: 12px; }
+input[type=range] { width: 100%; }
+#note { left: 14px; bottom: 14px; max-width: 640px; font-size: 12px; color: var(--ink2); }
+#note b { color: var(--ink); }
+.btn { background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; margin: 6px 6px 0 0; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="3D view of the access point, the boards, their sensing zones and live motion"></canvas>
+
+<div class="panel" id="top">
+  <h1>3D field · live</h1>
+  <div class="sub" id="sub">connecting…</div>
+  <button class="btn" id="spin" aria-pressed="false">Auto-rotate off</button>
+  <button class="btn" id="reset">Reset view</button>
+  <a class="btn" href="/" style="text-decoration:none;display:inline-block">2D floor plan / place devices</a>
+  <a class="btn" href="/csi3d" style="text-decoration:none;display:inline-block">CSI in 3D (raw signal)</a>
+  <a class="btn" href="/room" style="text-decoration:none;display:inline-block">Draw walls / furniture</a>
+  <button class="btn" id="wallsBtn" aria-pressed="false">Walls: see-through</button>
+</div>
+
+<div class="panel" id="boards"></div>
+
+<div class="panel" id="cloudp" style="right:14px;bottom:14px;width:330px">
+  <label><input type="checkbox" id="cloudOn" checked> <b>Motion cloud</b> (model estimate)</label>
+  <div class="muted" id="cloudTxt">-</div>
+  <label class="muted" for="zw">Assumed width of each link's sensitive area: <b id="zwv">1.0</b> m</label>
+  <input type="range" id="zw" min="0.3" max="3" step="0.1" value="1.0">
+  <div class="muted">Computed by the central system (rises at once, fades over a few seconds) and recorded every second. Two links can only say: near link 1,
+  near link 2, both (where they meet, at the AP), or neither. The figure is a symbol at the best fit, not a measured position or posture. Not validated.</div>
+</div>
+
+<div class="panel" id="note">
+  <b>How it runs:</b> the <b>AP</b> (the office Wi-Fi access point, white tower) sends about 50 frames a second.
+  Each <b>board</b> receives them and measures how the room changes the signal (CSI).
+  The <b>cigar-shaped zone</b> between AP and board is where a person changes that link most (first Fresnel zone, a <b>model</b>;
+  reflections make other places count too). It <b>fills and pulses</b> with the board's real motion score; the
+  <b>column</b> above a board is that score now, the <b>ring</b> on it your sensitivity.
+  It shows <b>which link</b> is disturbed, not where along it a person is. Positions come from the 2D floor plan;
+  heights are assumed (AP 2.4 m, boards 0.8 m). Drag to rotate, scroll to zoom.
+</div>
+
+<script>
+"use strict";
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const COL = ["#338ced", "#e76624", "#3fb37f", "#b26bd9"];
+const AP_H = 2.4, B_H = 0.8;
+const thr = JSON.parse(localStorage.getItem("pirThr") || "[5,5]");   // shared with the PIR and 2D views
+const T = (i) => thr[i] ?? 5;
+let S = null, built = false, spin = false;   // no auto-rotation (user, 2026-12-07)
+// ---------- motion cloud: computed by the central system (range_dashboard /api/cloud,
+// central_map.py): fast rise / slow fall, peak with hysteresis, recorded per second (replayable)
+let cloudOn = true, zoneW = Number(localStorage.getItem("zoneW") || 1.0);
+let srv = null, replayT = null;
+const EMBED = new URLSearchParams(location.search).get("embed") === "1";
+window.setReplay = (t) => { replayT = t; pollCloud(); };     // called by /central
+async function pollCloud() {
+  try {
+    const q = `/api/cloud?w=${zoneW}&thr=${(S ? S.boards : [0, 0]).map((b, i) => T(i)).join(",")}` + (replayT ? `&t=${Math.round(replayT)}` : "");
+    srv = await (await fetch(q, { cache: "no-store" })).json();
+  } catch (e) { srv = null; }
+}
+setInterval(pollCloud, 200);
+// display values eased every frame: rise fast (0.12 s), fall slow (0.8 s) -> quick and calm
+const disp = { vals: null, peak: null, peakA: 0, mot: [], still: [] };
+let lastFrame = 0;
+function ease(cur, tgt, dt) { const tau = tgt > cur ? 0.12 : 0.8; return cur + (tgt - cur) * (1 - Math.exp(-dt / tau)); }
+let wallsSolid = localStorage.getItem("wallsSolid") === "1";
+// ---------- the drawn room (room editor, /api/room): walls and furniture, drawn by the user
+let roomItems = [];
+async function pollRoom() { try { roomItems = (await (await fetch("/api/room", { cache: "no-store" })).json()).items || []; } catch (e) {} }
+pollRoom(); setInterval(pollRoom, 5000);
+// light from above-left: each face is shaded by its normal (Lambert + ambient)
+const LIGHT = (() => { const v = [-0.45, 0.8, -0.4], l = Math.hypot(...v); return v.map((x) => x / l); })();
+function shade(hex, k) {
+  const n = parseInt(hex.slice(1), 16), f = (c) => Math.max(0, Math.min(255, Math.round(c * k)));
+  return `rgb(${f(n >> 16)},${f((n >> 8) & 255)},${f(n & 255)})`;
+}
+function faceLight(nrm) { return 0.42 + 0.68 * Math.max(0, nrm[0] * LIGHT[0] + nrm[1] * LIGHT[1] + nrm[2] * LIGHT[2]); }
+function rbox(it, y0, h, w, d, color, alpha, dx, dz) {     // rotated, shaded box; dx/dz = offset in the item's frame
+  const a = it.rot * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), ox = (dx || 0), oz = (dz || 0);
+  const P = [[-w / 2, -d / 2], [w / 2, -d / 2], [w / 2, d / 2], [-w / 2, d / 2]]
+    .map(([u, v]) => [it.x + (u + ox) * c - (v + oz) * s, it.z + (u + ox) * s + (v + oz) * c]);
+  const lo = P.map(([x, z]) => [x, y0, z]), hi = P.map(([x, z]) => [x, y0 + h, z]);
+  const cx = P.reduce((t, p) => t + p[0], 0) / 4, cz = P.reduce((t, p) => t + p[1], 0) / 4;
+  const faces = [0, 1, 2, 3].map((i) => {
+    const j = (i + 1) % 4, mx = (P[i][0] + P[j][0]) / 2 - cx, mz = (P[i][1] + P[j][1]) / 2 - cz, l = Math.hypot(mx, mz) || 1;
+    return [[lo[i], lo[j], hi[j], hi[i]], [mx / l, 0, mz / l]];
+  });
+  faces.push([hi, [0, 1, 0]]);
+  // back-face culling: draw only faces turned to the camera, far ones first
+  const cam = camPos();
+  faces.filter(([f, n]) => { const m = f.reduce((t, p) => [t[0] + p[0] / 4, t[1] + p[1] / 4, t[2] + p[2] / 4], [0, 0, 0]);
+      return (cam[0] - m[0]) * n[0] + (cam[1] - m[1]) * n[1] + (cam[2] - m[2]) * n[2] > 0; })
+    .map(([f, n]) => [f, n, f.reduce((t, p) => t + (proj(p) || [0, 0, 1e9])[2], 0)]).sort((p, q) => q[2] - p[2])
+    .forEach(([f, n]) => { poly(f, shade(color, faceLight(n)), alpha); edge(f, alpha); });
+}
+function edge(f, alpha) {
+  const P = f.map(proj); if (P.some((p) => !p)) return;
+  ctx.globalAlpha = 0.35 * alpha; ctx.strokeStyle = "#0b0d10"; ctx.lineWidth = 1; ctx.beginPath();
+  P.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); ctx.stroke(); ctx.globalAlpha = 1;
+}
+function shadow(it) {                                       // soft contact shadow on the floor
+  if (it.type === "window" || it.type === "door") return;
+  const a = it.rot * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), g = 0.08 + Math.min(0.25, it.h * 0.08);
+  for (const [k, al] of [[1.0, 0.22], [1.0 + g, 0.10]]) {
+    const P = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => { const U = u * (it.w / 2) * k + 0.06 * it.h, V = v * (it.d / 2) * k + 0.05 * it.h;
+      return [it.x + U * c - V * s, 0.003, it.z + U * s + V * c]; });
+    poly(P, "#000000", al);
+  }
+}
+const RCOL = { wall: "#8d8d89", table: "#a0784f", chair: "#6f5a45", cabinet: "#7c7f86", sofa: "#5d6b7a",
+               door: "#c8a46e", window: "#8fd0e8", plant: "#4f9a5a", other: "#b0a0c8" };
+function drawRoom() {
+  roomItems.forEach(shadow);
+  const order = roomItems.map((it) => [it, (proj([it.x, 0, it.z]) || [0, 0, 0])[2]]).sort((p, q) => q[1] - p[1]);
+  for (const [it] of order) {
+    const col = RCOL[it.type] || RCOL.other;
+    if (it.type === "table") {
+      rbox(it, it.h - 0.04, 0.04, it.w, it.d, col, 0.9);
+      for (const [u, v] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) rbox(it, 0, it.h - 0.04, 0.05, 0.05, col, 0.9, u * (it.w / 2 - 0.06), v * (it.d / 2 - 0.06));
+    } else if (it.type === "chair") {
+      rbox(it, 0.42, 0.05, it.w, it.d, col, 0.9);
+      rbox(it, 0.47, Math.max(0.1, it.h - 0.47), it.w, 0.05, col, 0.9, 0, -it.d / 2 + 0.03);
+      for (const [u, v] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) rbox(it, 0, 0.42, 0.04, 0.04, col, 0.9, u * (it.w / 2 - 0.04), v * (it.d / 2 - 0.04));
+    } else if (it.type === "window") {
+      rbox(it, 0.9, it.h, it.w, it.d, col, 0.35);
+    } else if (it.type === "plant") {
+      rbox(it, 0, 0.35, it.w * 0.7, it.d * 0.7, "#7a5a3a", 0.9);
+      rbox(it, 0.35, Math.max(0.1, it.h - 0.35), it.w, it.d, col, 0.75);
+    } else {
+      rbox(it, 0, it.h, it.w, it.d, col, it.type === "wall" ? (wallsSolid ? 0.92 : 0.3) : 0.95);
+    }
+    if (it.label) label([it.x, it.h + 0.15, it.z], it.label, "#b9b8b0", 11, false);
+  }
+}
+function yawArrow(x, y, z, yaw, color) {          // the device's 0° direction as entered (orientation is not scored)
+  const a = yaw * Math.PI / 180, L = 0.45, e = [x + L * Math.cos(a), y, z + L * Math.sin(a)];
+  line([x, y, z], e, color, 3, 0.95);
+  const b1 = a + 2.6, b2 = a - 2.6;
+  line(e, [e[0] + 0.12 * Math.cos(b1), y, e[2] + 0.12 * Math.sin(b1)], color, 3, 0.95);
+  line(e, [e[0] + 0.12 * Math.cos(b2), y, e[2] + 0.12 * Math.sin(b2)], color, 3, 0.95);
+}
+// a stick figure: a SYMBOL for "a person here"; posture is not measured
+function figure(x, z, color, still, alpha) {     // a solid symbol of a person (size/posture NOT measured)
+  const A = alpha ?? 0.95, sw = still ? 0 : 0.12 * Math.sin(performance.now() / 260), o = { x, z, rot: (-yaw * 180 / Math.PI) };
+  shadow({ type: "p", x, z, w: 0.45, d: 0.3, h: 0.4, rot: o.rot });
+  rbox(o, 0, 0.82, 0.12, 0.14, color, A, -0.09, sw);          // legs
+  rbox(o, 0, 0.82, 0.12, 0.14, color, A, 0.09, -sw);
+  rbox(o, 0.82, 0.62, 0.40, 0.22, color, A);                 // torso
+  rbox(o, 0.86, 0.56, 0.09, 0.11, color, A, -0.255, -sw);    // arms
+  rbox(o, 0.86, 0.56, 0.09, 0.11, color, A, 0.255, sw);
+  const h = proj([x, 1.62, z]), h2 = proj([x, 1.74, z]);
+  if (h && h2) { const R = Math.max(2, Math.abs(h[1] - h2[1]));
+    const g = ctx.createRadialGradient(h[0] - R * 0.35, h[1] - R * 0.35, R * 0.1, h[0], h[1], R);
+    g.addColorStop(0, shade(color, 1.35)); g.addColorStop(1, shade(color, 0.6));
+    ctx.globalAlpha = A; ctx.fillStyle = g; ctx.beginPath(); ctx.arc(h[0], h[1], R, 0, 7); ctx.fill(); ctx.globalAlpha = 1; }
+}
+let yaw = -0.7, pitch = 0.55, dist = 9, target = [0, 0.8, 0];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function resize() { const d = devicePixelRatio || 1; cv.width = innerWidth * d; cv.height = innerHeight * d; ctx.setTransform(d, 0, 0, d, 0, 0); }
+addEventListener("resize", resize); resize();
+
+// ---------- camera
+function camPos() {   // world position of the camera (inverse of proj's rotation)
+  const cp = Math.cos(pitch), sp = Math.sin(pitch), cy = Math.cos(yaw), sy = Math.sin(yaw);
+  // camera at (0, 0, -dist) in view space; undo pitch then yaw
+  const y = sp * dist, z1 = -cp * dist;   // [y, z] = R_pitch^-1 [0, -dist]
+  const x = sy * z1, z = cy * z1;
+  return [target[0] + x, target[1] + y, target[2] + z];
+}
+function proj(p) {
+  let x = p[0] - target[0], y = p[1] - target[1], z = p[2] - target[2];
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  [x, z] = [cy * x - sy * z, sy * x + cy * z];
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  [y, z] = [cp * y + sp * z, -sp * y + cp * z];   // camera above, looking down
+  z += dist;
+  if (z < 0.1) return null;
+  const f = Math.min(innerWidth, innerHeight) * 0.9;
+  return [innerWidth / 2 + f * x / z, innerHeight / 2 - f * y / z, z];
+}
+let drag = null;
+cv.addEventListener("mousedown", (e) => { drag = [e.clientX, e.clientY]; });
+addEventListener("mouseup", () => { drag = null; });
+addEventListener("mousemove", (e) => {
+  if (!drag) return;
+  yaw += (e.clientX - drag[0]) * 0.008; pitch = Math.max(0.08, Math.min(1.45, pitch + (e.clientY - drag[1]) * 0.006));
+  drag = [e.clientX, e.clientY];
+});
+cv.addEventListener("wheel", (e) => { e.preventDefault(); dist = Math.max(2.5, Math.min(40, dist * (e.deltaY > 0 ? 1.1 : 0.9))); }, { passive: false });
+document.getElementById("spin").onclick = (e) => { spin = !spin; e.target.textContent = "Auto-rotate " + (spin ? "on" : "off"); e.target.setAttribute("aria-pressed", String(spin)); };
+(() => { const b = document.getElementById("wallsBtn"); if (!b) return;
+  const upd = () => { b.textContent = "Walls: " + (wallsSolid ? "solid" : "see-through"); b.setAttribute("aria-pressed", String(wallsSolid)); }; upd();
+  b.onclick = () => { wallsSolid = !wallsSolid; localStorage.setItem("wallsSolid", wallsSolid ? "1" : "0"); upd(); }; })();
+document.getElementById("reset").onclick = () => { yaw = -0.7; pitch = 0.55; fit(); };
+
+// ---------- geometry helpers
+function line(a, b, color, w, alpha) {
+  const p = proj(a), q = proj(b); if (!p || !q) return;
+  ctx.globalAlpha = alpha ?? 1; ctx.strokeStyle = color; ctx.lineWidth = w;
+  ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke(); ctx.globalAlpha = 1;
+}
+function poly(pts, fill, alpha) {
+  const P = pts.map(proj); if (P.some((p) => !p)) return;
+  ctx.globalAlpha = alpha; ctx.fillStyle = fill; ctx.beginPath();
+  P.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1;
+}
+function label(p3, text, color, size, bold) {
+  const p = proj(p3); if (!p) return;
+  ctx.font = `${bold ? 700 : 500} ${size}px system-ui, sans-serif`; ctx.textAlign = "center";
+  ctx.lineWidth = 4; ctx.strokeStyle = "rgba(11,13,16,.9)"; ctx.strokeText(text, p[0], p[1]);
+  ctx.fillStyle = color; ctx.fillText(text, p[0], p[1]);
+}
+function box(c, w, h, d, color, alpha) {          // c = bottom centre
+  const [x, y, z] = c, X = [x - w / 2, x + w / 2], Z = [z - d / 2, z + d / 2], Y = [y, y + h];
+  const v = (i, j, k) => [X[i], Y[j], Z[k]];
+  const faces = [[v(0,0,0), v(1,0,0), v(1,1,0), v(0,1,0)], [v(0,0,1), v(1,0,1), v(1,1,1), v(0,1,1)],
+                 [v(0,0,0), v(0,0,1), v(0,1,1), v(0,1,0)], [v(1,0,0), v(1,0,1), v(1,1,1), v(1,1,0)],
+                 [v(0,1,0), v(1,1,0), v(1,1,1), v(0,1,1)]];
+  faces.map((f) => [f, f.reduce((s, p) => s + (proj(p) || [0, 0, 1e9])[2], 0)]).sort((a, b) => b[1] - a[1])
+       .forEach(([f], i) => poly(f, color, alpha * (0.55 + 0.1 * i)));
+}
+// orthonormal frame along a -> b
+function frame(a, b) {
+  const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], L = Math.hypot(...d), u = d.map((x) => x / L);
+  let r = Math.abs(u[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+  let v = [u[1] * r[2] - u[2] * r[1], u[2] * r[0] - u[0] * r[2], u[0] * r[1] - u[1] * r[0]];
+  const vl = Math.hypot(...v); v = v.map((x) => x / vl);
+  const w = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+  return { u, v, w, L };
+}
+// first Fresnel ellipsoid between a and b (foci), as rings
+function ellipsoid(a, b, lam, color, fillA, lineA, scale) {
+  const F = frame(a, b), A = (F.L + lam / 2) / 2, B = Math.sqrt(Math.max(A * A - (F.L / 2) ** 2, 1e-6)) * (scale || 1);
+  const c = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+  const P = (t, ph) => { const x = A * Math.cos(t), r = B * Math.sin(t);
+    return [0, 1, 2].map((k) => c[k] + F.u[k] * x + r * (F.v[k] * Math.cos(ph) + F.w[k] * Math.sin(ph))); };
+  const NT = 14, NP = 18;
+  for (let i = 1; i < NT; i++) {                     // rings
+    const t = Math.PI * i / NT, pts = [];
+    for (let j = 0; j <= NP; j++) pts.push(P(t, 2 * Math.PI * j / NP));
+    if (fillA > 0.005) poly(pts, color, fillA / 3);
+    for (let j = 0; j < NP; j++) line(pts[j], pts[j + 1], color, 1, lineA);
+  }
+  for (let j = 0; j < NP; j += 3) {                  // meridians
+    for (let i = 0; i < NT; i++) line(P(Math.PI * i / NT, 2 * Math.PI * j / NP), P(Math.PI * (i + 1) / NT, 2 * Math.PI * j / NP), color, 1, lineA * 0.6);
+  }
+  return B;
+}
+const LOGY = (v) => Math.max(0, Math.min(1, (Math.log10(Math.max(v, 0.3)) - Math.log10(0.3)) / 3));   // 0.3..300 sigma
+
+// ---------- scene from the 2D layout
+function world() {
+  // positions in metres from the central server (central_map.device_geometry): the room editor's
+  // entries (x, height y, z, angle) where given, else the floor-plan cell + assumed height
+  const L = S.layout, g = S.geom || {}, cm = L.cell_m;
+  const pos = (p, h) => [(p.col + 0.5) * cm, h, (p.row + 0.5) * cm];
+  const ap = g.ap || (L.ap ? pos(L.ap, AP_H) : null);
+  const boards = S.boards.map((b, i) => (g.boards && g.boards[i]) || (b.cell ? pos(b.cell, B_H) : null));
+  return { W: g.W || L.cols * cm, D: g.D || L.rows * cm, cm: g.W ? 0.5 : cm, ap, boards,
+           yaw: g.yaw || { ap: null, boards: [] }, from: g.from || { ap: null, boards: [] } };
+}
+function fit() {
+  if (!S || !S.layout) return;
+  const w = world(); target = [w.W / 2, 0.8, w.D / 2]; dist = Math.max(w.W, w.D) * 0.8 + 1.5;
+}
+
+function draw(tms) {
+  const t = tms / 1000, dt = Math.min(0.2, Math.max(0, t - lastFrame)); lastFrame = t;
+  if (srv && srv.vals) {
+    if (!disp.vals || disp.vals.length !== srv.vals.length) disp.vals = srv.vals.map(() => 0);
+    disp.vals = disp.vals.map((v, k) => ease(v, srv.vals[k], dt));
+    // the peak may glide only a short way (noise); a jump of > 1 m is the model switching links,
+    // NOT a person walking that way: fade out, then reappear at the new spot (no invented direction)
+    const far = srv.peak && disp.peak && Math.hypot(srv.peak[0] - disp.peak[0], srv.peak[1] - disp.peak[1]) > 1.0;
+    if (far) { disp.peakA = ease(disp.peakA, 0, 0.25 * dt / 0.12 * 4); if (disp.peakA < 0.05) disp.peak = srv.peak.slice(); }
+    else {
+      if (srv.peak) disp.peak = disp.peak ? [ease(disp.peak[0], srv.peak[0], dt), ease(disp.peak[1], srv.peak[1], dt)] : srv.peak.slice();
+      disp.peakA = ease(disp.peakA, srv.peak ? 1 : 0, dt);
+    }
+    (srv.states || []).forEach((x, i) => disp.still[i] = ease(disp.still[i] || 0, x === "still" && !srv.peak ? 1 : 0, dt));
+  }
+  if (S) S.boards.forEach((b, i) => { const m = b.ok && b.motion_now != null ? b.motion_now : 0; disp.mot[i] = ease(disp.mot[i] ?? m, m, dt); });
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  if (spin && !drag) yaw += 0.0018;
+  if (!S || !S.layout) { requestAnimationFrame(draw); return; }
+  const w = world(), lam = 299.792458 / (S.freq_mhz || 2412);
+  // floor: solid, lit, with a faint grid
+  poly([[0, 0, 0], [w.W, 0, 0], [w.W, 0, w.D], [0, 0, w.D]], "#24272c", 1);
+  for (let x = 0; x <= w.W + 1e-6; x += w.cm) line([x, 0, 0], [x, 0, w.D], "#2e3237", 1, 0.8);
+  for (let z = 0; z <= w.D + 1e-6; z += w.cm) line([0, 0, z], [w.W, 0, z], "#2e3237", 1, 0.8);
+  // origin (0, 0, 0) and axes: x red (0°), z blue (90°), y up green
+  line([0, 0.01, 0], [1, 0.01, 0], "#eb6263", 3, 0.95); label([1.15, 0.05, 0], "x · 0°", "#eb6263", 11, true);
+  line([0, 0.01, 0], [0, 0.01, 1], "#5b9cf0", 3, 0.95); label([0, 0.05, 1.2], "z · 90°", "#5b9cf0", 11, true);
+  line([0, 0, 0], [0, 1, 0], "#7fdc8f", 3, 0.95); label([0, 1.15, 0], "y (height)", "#7fdc8f", 11, true);
+  label([0, 0.05, -0.15], "(0, 0, 0)", "#eeeeea", 11, false);
+  // motion glow on the floor (central model), eased
+  if (cloudOn && srv && srv.nz && disp.vals) {
+    const cw = srv.W / srv.nx, cd = srv.D / srv.nz;
+    disp.vals.forEach((v, k) => { if (v < 6) return; const ix = Math.floor(k / srv.nz), iz = k % srv.nz, x0 = ix * cw, z0 = iz * cd, q = v / 100;
+      poly([[x0, 0.004, z0], [x0 + cw, 0.004, z0], [x0 + cw, 0.004, z0 + cd], [x0, 0.004, z0 + cd]],
+           q > 0.66 ? "#eb6263" : q > 0.4 ? "#f18a59" : "#fbb315", 0.10 + 0.55 * q); });
+  }
+  // AP waves on the floor (the AP transmits; frames ~50/s)
+  if (w.ap) {
+    const R = Math.max(w.W, w.D);
+    for (let k = 0; k < 4; k++) {
+      const r = ((t * 0.9 + k / 4) % 1) * R, pts = [];
+      for (let j = 0; j <= 48; j++) { const a = 2 * Math.PI * j / 48; pts.push([w.ap[0] + r * Math.cos(a), 0.01, w.ap[2] + r * Math.sin(a)]); }
+      for (let j = 0; j < 48; j++) line(pts[j], pts[j + 1], "#f0efec", 1, 0.22 * (1 - r / R));
+    }
+  }
+  drawRoom();
+  // links: zone, packets, glow, pulse
+  S.boards.forEach((b, i) => {
+    const bp = w.boards[i]; if (!bp || !w.ap) return;
+    const a = [w.ap[0], w.ap[1], w.ap[2]], c = [bp[0], bp[1], bp[2]], color = COL[i % COL.length];
+    const mv = b.ok ? disp.mot[i] : null, hot = mv != null && mv >= T(i);
+    const k = mv == null ? 0 : Math.min(1, mv / T(i));
+    ellipsoid(a, c, lam, color, 0.05 + 0.5 * k, 0.25 + 0.5 * k);
+    if (hot) { const ph = (t * 1.4) % 1; ellipsoid(a, c, lam, color, 0, 0.6 * (1 - ph), 1 + 2.5 * ph); }
+    line(a, c, color, 1.5, b.ok ? 0.9 : 0.25);
+    // frames flowing AP -> board, density from the CSI rate
+    const rate = (b.state && b.state.rate) || 0, n = b.ok ? Math.max(2, Math.min(14, Math.round(rate / 4))) : 0;
+    for (let j = 0; j < n; j++) {
+      const f = ((t * 0.6) + j / n) % 1, p = proj([a[0] + (c[0] - a[0]) * f, a[1] + (c[1] - a[1]) * f, a[2] + (c[2] - a[2]) * f]);
+      if (!p) continue;
+      ctx.fillStyle = hot ? "#eb6263" : "#f0efec"; ctx.globalAlpha = 0.85;
+      ctx.beginPath(); ctx.arc(p[0], p[1], Math.max(1.5, 5 / p[2] * 3), 0, 7); ctx.fill(); ctx.globalAlpha = 1;
+    }
+  });
+  // motion cloud from the central system, columns drawn back to front
+  if (cloudOn && srv && srv.vals && srv.nz) {
+    const st = srv.states || [];
+    if (disp.peak && disp.peakA > 0.03) {
+      const [px, pz] = disp.peak, ph = (t * 1.2) % 1, ring = [];
+      for (let j = 0; j <= 32; j++) { const a = 2 * Math.PI * j / 32; ring.push([px + (0.2 + 0.6 * ph) * Math.cos(a), 0.02, pz + (0.2 + 0.6 * ph) * Math.sin(a)]); }
+      for (let j = 0; j < 32; j++) line(ring[j], ring[j + 1], "#eb6263", 2, (1 - ph) * disp.peakA);
+      figure(px, pz, "#e2585a", false, 0.95 * disp.peakA);
+      if (disp.peakA > 0.5) label([px, 2.05, pz], "movement · best fit (model; figure = symbol)", "#eb6263", 12, true);
+    }
+    // "still": the board says present without motion -> a symbol on that link's middle (fades in/out)
+    st.forEach((x, i) => {
+      const a = disp.still[i] || 0;
+      if (a < 0.03 || !w.ap || !w.boards[i]) return;
+      const mx = (w.ap[0] + w.boards[i][0]) / 2, mz = (w.ap[2] + w.boards[i][2]) / 2;
+      figure(mx, mz, "#5b9cf0", true, 0.9 * a);
+      if (a > 0.5) label([mx, 2.05, mz], `someone still near link B${i + 1} (symbol; posture not measured)`, "#9cc3f5", 12, true);
+    });
+    cloudInfo = (replayT ? "REPLAY " + new Date(replayT * 1000).toLocaleTimeString() + " · " : "live · ") +
+      (srv.names || []).map((n, i) => `B${i + 1} ${st[i] || "no data"}`).join(", ") +
+      ` · activity ${Math.round((srv.A || 0) * 100)} %` + (srv.peak ? " · peak shown" : "");
+  } else if (cloudOn) cloudInfo = "waiting for the central system…";
+
+  // AP tower
+  if (w.ap) {
+    const ah = w.ap[1];
+    box([w.ap[0], 0, w.ap[2]], 0.08, ah, 0.08, "#9c9c9c", 0.9);
+    box([w.ap[0], ah - 0.05, w.ap[2]], 0.45, 0.1, 0.45, "#f0efec", 0.95);
+    if (w.yaw.ap != null) yawArrow(w.ap[0], ah + 0.06, w.ap[2], w.yaw.ap, "#f0efec");
+    label([w.ap[0], ah + 0.35, w.ap[2]], `AP · Wi-Fi access point (signal source) · (${w.ap[0].toFixed(1)}, ${ah.toFixed(1)}, ${w.ap[2].toFixed(1)}) m` +
+      (w.from.ap === "room" ? "" : " · position not entered"), "#f0efec", 13, true);
+  }
+  // boards + motion columns
+  S.boards.forEach((b, i) => {
+    const bp = w.boards[i]; if (!bp) return;
+    const color = COL[i % COL.length], mv = b.ok ? disp.mot[i] : null, hot = mv != null && mv >= T(i);
+    const bh = bp[1];
+    box([bp[0], 0, bp[2]], 0.05, bh, 0.05, "#6b6b6b", 0.8);
+    box([bp[0], bh, bp[2]], 0.32, 0.06, 0.22, color, 0.95);
+    if (w.yaw.boards[i] != null) yawArrow(bp[0], bh + 0.08, bp[2], w.yaw.boards[i], color);
+    const H = 2.0, base = bh + 0.15, top = base + (mv == null ? 0 : LOGY(mv) * H);
+    box([bp[0], base, bp[2]], 0.14, Math.max(0.01, top - base), 0.14, hot ? "#eb6263" : color, 0.75);
+    const ty = base + LOGY(T(i)) * H, ring = [];
+    for (let j = 0; j <= 24; j++) { const a = 2 * Math.PI * j / 24; ring.push([bp[0] + 0.22 * Math.cos(a), ty, bp[2] + 0.22 * Math.sin(a)]); }
+    for (let j = 0; j < 24; j++) line(ring[j], ring[j + 1], "#eb6263", 2, 0.9);
+    label([bp[0], top + 0.3, bp[2]], `B${i + 1} ${mv == null ? "no data" : (hot ? "MOTION " : "") + mv.toFixed(1) + " σ"}`, hot ? "#eb6263" : "#eeeeea", 13, true);
+  });
+  requestAnimationFrame(draw);
+}
+
+// ---------- side panel
+let cloudInfo = "-";
+setInterval(() => { const el = document.getElementById("cloudTxt"); if (el) el.textContent = cloudOn ? cloudInfo : "off"; }, 500);
+document.getElementById("cloudOn").onchange = (e) => { cloudOn = e.target.checked; };
+document.getElementById("zw").value = zoneW; document.getElementById("zwv").textContent = zoneW.toFixed(1);
+document.getElementById("zw").oninput = (e) => { zoneW = Number(e.target.value); localStorage.setItem("zoneW", String(zoneW)); document.getElementById("zwv").textContent = zoneW.toFixed(1); };
+function panel() {
+  const el = document.getElementById("boards");
+  if (!built) {
+    built = true;
+    el.innerHTML = S.boards.map((b, i) => `<div class="bd">
+      <div class="bn"><span class="sw" style="background:${COL[i % COL.length]}"></span>${esc(b.name)} (B${i + 1})</div>
+      <div class="big" id="mv${i}">-</div>
+      <div class="muted" id="mi${i}"></div>
+      <label class="muted" for="s${i}">Sensitivity: lights up at <b id="tv${i}">${T(i)}</b> σ (lower = reaches further, more false alarms)</label>
+      <input type="range" id="s${i}" min="3" max="60" step="1" value="${T(i)}">
+    </div>`).join("");
+    S.boards.forEach((b, i) => document.getElementById("s" + i).oninput = (e) => {
+      thr[i] = Number(e.target.value); localStorage.setItem("pirThr", JSON.stringify(thr));
+      document.getElementById("tv" + i).textContent = thr[i]; });
+  }
+  S.boards.forEach((b, i) => {
+    const mv = replayT && srv && srv.motions ? srv.motions[i] : (b.ok ? b.motion_now : null), hot = mv != null && mv >= T(i), el2 = document.getElementById("mv" + i);
+    if (!el2) return;
+    el2.textContent = mv == null ? "NO DATA" : (hot ? "MOTION " : "quiet ") + mv.toFixed(1) + " σ";
+    el2.className = "big" + (hot ? " hot" : "");
+    const s = b.state || {};
+    document.getElementById("mi" + i).textContent = b.ok ? `${s.rate ?? "-"} frames/s from the AP · signal ${s.rssi ?? "-"} dBm` +
+      (b.cell ? "" : " · NOT PLACED on the floor plan") : (b.err || "no data");
+  });
+}
+
+async function refresh() {
+  try {
+    const j = await (await fetch("/api/all", { cache: "no-store" })).json();
+    const first = !S; S = j;
+    if (first) fit();
+    document.getElementById("sub").textContent = `${new Date(j.now * 1000).toLocaleTimeString()} · ${j.boards.length} boards · ` +
+      (j.layout && j.layout.ap ? "AP placed" : "AP NOT placed: place it on the 2D floor plan") + (j.demo ? " · SYNTHETIC DEMO" : "");
+    panel();
+  } catch (e) { document.getElementById("sub").textContent = "range dashboard not reachable"; }
+}
+refresh(); setInterval(refresh, 250);
+if (EMBED) {
+  for (const id of ["note", "top"]) { const e = document.getElementById(id); if (e) e.style.display = "none"; }
+  document.querySelectorAll("#cloudp > .muted:last-child").forEach((e) => e.style.display = "none");
+  for (const id of ["boards", "cloudp"]) { const e = document.getElementById(id); if (e) { e.style.width = "250px"; e.style.fontSize = "12px"; } }
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

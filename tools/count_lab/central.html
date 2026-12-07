@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Central - ESP32-C5 Wi-Fi sensing</title>
+<style>
+:root { --bg: #0b0d10; --panel: #14161a; --ink: #eeeeea; --ink2: #b9b8b0; --line: #2f2f2c; --hot: #eb6263; --b1: #338ced; --b2: #e76624; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.app { display: grid; height: 100vh; grid-template-columns: 1fr 34%; grid-template-rows: auto 1fr 1fr 150px; gap: 8px; padding: 8px; box-sizing: border-box; }
+header { grid-column: 1 / 3; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+h1 { font-size: 18px; margin: 0; }
+.badge { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); font-weight: 700; font-size: 12px; }
+.badge.live { color: #7fdc8f; border-color: #2f6b3a; }
+.badge.replay { color: #fbb315; border-color: #6b5a2f; }
+.st { display: flex; gap: 10px; flex-wrap: wrap; }
+.chip { display: flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.chip b { font-variant-numeric: tabular-nums; }
+.chip.moving { border-color: var(--hot); color: var(--hot); }
+.sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.btn { background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+.frame { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--panel); position: relative; min-height: 0; }
+.frame iframe { width: 100%; height: 100%; border: 0; display: block; }
+.cap { position: absolute; left: 10px; bottom: 8px; color: var(--ink2); font-size: 12px; pointer-events: none; }
+#main { grid-row: 2 / 4; }
+#tl { grid-column: 1 / 3; padding: 8px 12px; }
+#tl canvas { width: 100%; height: 100px; display: block; cursor: pointer; }
+.bframe { display: grid; grid-template-rows: 1fr 96px; }
+.bframe iframe { height: 100%; }
+.spec { width: 100%; height: 96px; display: block; border-top: 1px solid var(--line); }
+.muted { color: var(--ink2); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Central · Wi-Fi sensing</h1>
+    <span class="badge live" id="mode">LIVE</span>
+    <span class="muted" id="clock">-</span>
+    <div class="st" id="states"></div>
+    <button class="btn" id="liveBtn">Back to live</button>
+    <a class="btn" href="/room" style="text-decoration:none">Draw walls / furniture</a>
+    <button class="btn" id="useLearned" title="set each board's sensitivity to the value learned from its quiet hours">Use learned sensitivity</button>
+    <span class="muted">One central system: reads both boards, records every second (24 h), builds the 3D map. Model estimate, not validated.</span>
+    <div class="muted" id="learned" style="flex-basis:100%">learning from the recorded data…</div>
+    <div class="muted" id="details" style="flex-basis:100%">details: waiting…</div>
+    <div class="muted" id="mr" style="flex-basis:100%">second detector (Espressif-style, multi-reference): waiting…</div>
+  </header>
+  <div class="frame" id="main"><iframe id="f3d" src="/3d?embed=1" title="3D room with the motion cloud"></iframe><div class="cap">3D room · motion cloud (central model) · drag to rotate</div></div>
+  <div class="frame bframe"><iframe src="/csi3d?board=0&embed=1" title="board 1 signal in 3D"></iframe><canvas class="spec" id="sp0" aria-label="board 1 spectrogram, last 30 s"></canvas></div>
+  <div class="frame bframe"><iframe src="/csi3d?board=1&embed=1" title="board 2 signal in 3D"></iframe><canvas class="spec" id="sp1" aria-label="board 2 spectrogram, last 30 s"></canvas></div>
+  <div class="frame" id="tl">
+    <div class="muted" id="tlcap">Last 24 h, highest motion per minute (log scale) · click to replay that moment in the 3D room · red = above sensitivity</div>
+    <canvas id="tlc" aria-label="24-hour motion timeline per board; click to replay"></canvas>
+  </div>
+</div>
+<script>
+"use strict";
+const COL = ["#338ced", "#e76624"];
+const thr = () => JSON.parse(localStorage.getItem("pirThr") || "[5,5]");
+let tl = null, replay = null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function setReplay(t) {
+  replay = t;
+  const f = $("f3d").contentWindow; if (f && f.setReplay) f.setReplay(t);
+  $("mode").textContent = t ? "REPLAY " + new Date(t * 1000).toLocaleString() : "LIVE";
+  $("mode").className = "badge " + (t ? "replay" : "live");
+  drawTl(); states();
+}
+$("liveBtn").onclick = () => setReplay(null);
+// learned from the recorded data (auto_learn.py, re-run every 3 h by the server)
+let learnedRep = null;
+async function learned() {
+  try { learnedRep = await (await fetch("/api/learned", { cache: "no-store" })).json(); } catch (e) { return; }
+  const B = (learnedRep && learnedRep.boards) || [];
+  if (!B.length) { $("learned").textContent = "learned: " + ((learnedRep && learnedRep.error) || "no data yet"); return; }
+  const hh = (h) => String(h).padStart(2, "0") + ":00";
+  $("learned").textContent = "Learned from the data (no labels): " + B.map((b, i) => b.error ? `board ${i + 1}: ${b.error}` :
+    `board ${i + 1}: quiet hours ${hh(b.quiet_hours[0])}-${hh(b.quiet_hours[1])}, sensitivity ${b.learned_threshold} σ, ` +
+    `held-out check ${b.holdout.passed ? "passed" : "FAILED"} (${(100 * b.holdout.test_false_alarm).toFixed(2)} % false motion on ${b.holdout.test_seconds} unseen quiet seconds)`).join(" · ") +
+    ` · updated ${new Date(learnedRep.learned_at * 1000).toLocaleTimeString()} · a person sitting still is not learned`;
+}
+$("useLearned").onclick = () => {
+  const B = (learnedRep && learnedRep.boards) || [];
+  const cur = JSON.parse(localStorage.getItem("pirThr") || "[5,5]");
+  const next = cur.map((v, i) => (B[i] && !B[i].error && B[i].holdout.passed) ? B[i].learned_threshold : v);
+  localStorage.setItem("pirThr", JSON.stringify(next));
+  document.querySelectorAll("iframe").forEach((f) => f.contentWindow.location.reload());
+  $("learned").textContent = `sensitivity set to ${next.join(" / ")} σ (board 1 / board 2) · ` + $("learned").textContent;
+};
+learned(); setInterval(learned, 60000);
+// second detector (multiref.py, D-189): Espressif-style wander/jitter against up to 10 learned empty-room references
+async function mr() {
+  let j; try { j = await (await fetch("/api/all", { cache: "no-store" })).json(); } catch (e) { return; }
+  const parts = (j.boards || []).map((b, i) => {
+    const m = b.state && b.state.mr;
+    if (!b.ok || !m) return `board ${i + 1}: no data`;
+    const st = m.leave_left ? `leave the room now (${m.leave_left} s)` : m.training ? `training, keep the room empty (${m.train_left} s)` :
+      m.paused_h ? `self-learning paused ${m.paused_h} h (the room was busy)` :
+      m.someone == null ? (m.learning ? "learning the empty room now" : m.auto ? "waiting for a quiet stretch (30 min) to learn the empty room" :
+        "not trained: press Train with the room empty (learns by itself once 3 quiet nights are recorded)") :
+      m.move ? "MOVE" : m.someone ? "SOMEONE" : "empty";
+    const tr = "";
+    return `board ${i + 1}: <b>${st}</b> · empty-room references ${m.refs}/10 · wander ${m.wander == null ? "-" : m.wander.toExponential(1)}` +
+      ` (level ${m.thr_w == null ? "-" : m.thr_w.toExponential(1)}) · jitter ${m.jitter == null ? "-" : m.jitter.toExponential(1)} (level ${m.thr_j == null ? "-" : m.thr_j.toExponential(1)})` +
+      `${m.learning ? " · learning now" : ""}${tr} <button class="btn" data-b="${i}" style="padding:1px 8px">Train now (room empty, 60 s)</button>`;
+  });
+  $("mr").innerHTML = "Second detector (after Espressif's esp-radar; learns the empty room by itself at quiet times): " + parts.join(" · ");
+  document.querySelectorAll("#mr button").forEach((btn) => btn.onclick = async () => {
+    await fetch(`/api/multiref/train?board=${btn.dataset.b}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seconds: 60 }) });
+    mr();
+  });
+}
+mr(); setInterval(mr, 2000);
+const LOGY = (v) => Math.max(0, Math.min(1, Math.log10(Math.max(v, 0.3) / 0.3) / 3));
+function drawTl() {
+  const c = $("tlc"), d = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  c.width = W * d; c.height = H * d; const g = c.getContext("2d"); g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, W, H);
+  if (!tl || !tl.rows.length) { g.fillStyle = "#b9b8b0"; g.fillText("collecting… (the history fills as the boards send data)", 10, 20); return; }
+  const t0 = tl.rows[0][0], t1 = tl.now, X = (t) => (t - t0) / (t1 - t0) * W, lane = (H - 16) / tl.names.length, th = thr();
+  tl.names.forEach((n, i) => {
+    const y0 = i * lane;
+    g.fillStyle = "#1d2024"; g.fillRect(0, y0 + 2, W, lane - 4);
+    for (const [t, vals] of tl.rows) {
+      const v = vals[i]; if (v == null) continue;
+      const h = Math.max(1, LOGY(v) * (lane - 6)), x = X(t), w = Math.max(1, X(t + tl.step) - x - 0.5);
+      g.fillStyle = v >= (th[i] ?? 5) ? "#eb6263" : COL[i % 2]; g.globalAlpha = 0.9;
+      g.fillRect(x, y0 + lane - 2 - h, w, h);
+    }
+    g.globalAlpha = 1; g.fillStyle = "#eeeeea"; g.font = "11px system-ui"; g.fillText(n, 4, y0 + 13);
+  });
+  g.fillStyle = "#8a8984"; g.font = "10px system-ui";
+  for (let h = 0; h <= 24; h += 3) { const t = t1 - h * 3600; if (t < t0) continue; const x = X(t);
+    g.fillRect(x, H - 14, 1, 4); g.fillText(new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), Math.min(x + 2, W - 34), H - 2); }
+  if (replay) { const x = X(replay); g.fillStyle = "#fbb315"; g.fillRect(x - 1, 0, 2, H - 14); }
+}
+$("tlc").onclick = (e) => {
+  if (!tl || !tl.rows.length) return;
+  const r = e.target.getBoundingClientRect(), t0 = tl.rows[0][0];
+  setReplay(Math.round(t0 + (e.clientX - r.left) / r.width * (tl.now - t0)));
+};
+async function loadTl() { try { tl = await (await fetch("/api/timeline?hours=24&step=60", { cache: "no-store" })).json(); drawTl(); } catch (e) {} }
+async function states() {
+  try {
+    const th = thr(), q = `/api/cloud?thr=${th.join(",")}` + (replay ? `&t=${replay}` : "");
+    const c = await (await fetch(q, { cache: "no-store" })).json();
+    $("clock").textContent = new Date((replay || Date.now() / 1000) * 1000).toLocaleString();
+    $("states").innerHTML = c.names.map((n, i) => { const s = c.states[i], m = c.motions[i];
+      return `<span class="chip ${s === "moving" ? "moving" : ""}"><span class="sw" style="background:${COL[i % 2]}"></span>${esc(n)}: <b>${s ? s.toUpperCase() : "NO DATA"}</b>${m != null ? " · " + m.toFixed(1) + " σ" : ""}</span>`; }).join("") +
+      `<span class="chip">${c.peak ? "movement placed (best fit)" : "no movement to place"}</span>` + (c.layout_ok ? "" : `<span class="chip">floor plan not read</span>`);
+  } catch (e) { $("states").textContent = "central system not reachable"; }
+}
+// ---------- details per board: geometry, radio, movement speed (each one says how it was obtained)
+const lastSpec = [];
+const AP_H = 2.4, B_H = 0.8;             // assumed heights (m), as in the 3D view
+async function details() {
+  let a; try { a = await (await fetch("/api/all", { cache: "no-store" })).json(); } catch (e) { return; }
+  const L = a.layout, lam = 299.792458 / a.freq_mhz;     // wavelength (m)
+  const g = a.geom || {}, fr = g.from || {};
+  const entered = fr.ap === "room" && (fr.boards || []).every((x) => x === "room");
+  const head = `Channel ${a.freq_mhz.toFixed(0)} MHz (${a.freq_from}), wavelength ${(lam * 100).toFixed(1)} cm · room ${(g.W || 0).toFixed(1)} × ${(g.D || 0).toFixed(1)} m` +
+    (entered ? " · positions entered in the room editor" : " · some positions are floor-plan placeholders with assumed heights: enter them at /room");
+  const parts = a.boards.map((b, i) => {
+    if (!b.ok) return `board ${i + 1}: no data`;
+    const st = b.state || {}, out = [];
+    const A = g.ap, B = g.boards && g.boards[i];
+    if (A && B) {
+      const d2 = Math.hypot(B[0] - A[0], B[2] - A[2]), d3 = Math.hypot(d2, A[1] - B[1]), rF = Math.sqrt(lam * d3) / 2;
+      out.push(`at (${B[0].toFixed(1)}, ${B[1].toFixed(1)}, ${B[2].toFixed(1)}) m${fr.boards && fr.boards[i] === "room" ? "" : " (placeholder)"}` +
+        (g.yaw && g.yaw.boards && g.yaw.boards[i] != null ? `, angle ${g.yaw.boards[i].toFixed(0)}°` : ""));
+      out.push(`link ${d3.toFixed(2)} m (floor ${d2.toFixed(2)} m)`,
+               `sensitive zone ${d3.toFixed(1)} m long, ${(2 * rF * 100).toFixed(0)} cm wide at the middle (1st Fresnel zone)`);
+    }
+    if (st.rssi_ema != null) {
+      // log-distance path loss at this frequency, ASSUMED AP power 20 dBm and exponent 2 (free space) to 3 (office)
+      const pl = 20 - st.rssi_ema, fspl1 = 20 * Math.log10(4 * Math.PI / lam);
+      const dA = Math.pow(10, (pl - fspl1) / 30), dB = Math.pow(10, (pl - fspl1) / 20);
+      out.push(`signal ${st.rssi_ema.toFixed(0)} dBm → radio distance ≈${dA.toFixed(1)}-${dB.toFixed(1)} m (assumes 20 dBm, no wall)`);
+    }
+    out.push(`${(st.rate || 0).toFixed(0)} frames/s`);
+    const sp = lastSpec[i];
+    if (sp && sp.dom_hz) {
+      const v = sp.dom_hz * lam;      // reflected path length change per second
+      out.push(`movement at ${sp.dom_hz.toFixed(1)} Hz (+${sp.dom_db} dB): reflected path changes ≈${v.toFixed(2)} m/s, a body ≈${(v / 2).toFixed(2)} m/s or more (${v / 2 < 0.3 ? "slow / small" : v / 2 < 1.0 ? "walking pace" : "fast"})`);
+    } else if (sp && sp.p && sp.p.length) out.push("no dominant movement frequency (still or empty)");
+    return `<b>board ${i + 1}</b>: ` + out.join(" · ");
+  });
+  $("details").innerHTML = head + "<br>" + parts.join("<br>");
+}
+details(); setInterval(details, 1000);
+// spectrogram per board (lab_server /api/spectrum): x = last 30 s, y = 0-12.5 Hz, fixed scale
+const SRAMP = ["#0f1418", "#12313a", "#1a5563", "#1f6f80", "#3197ab", "#45b8cc", "#74d3e3", "#a6ecf7", "#ffffff"];
+const DB_LO = -18, DB_HI = 22, F_MAX = 12.5;
+async function spec(i) {
+  const c = $("sp" + i); if (!c) return;
+  let j; try { j = await (await fetch(`/api/spectrum?board=${i}`, { cache: "no-store" })).json(); } catch (e) { return; }
+  lastSpec[i] = j;
+  const d = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  c.width = W * d; c.height = H * d; const g = c.getContext("2d"); g.setTransform(d, 0, 0, d, 0, 0);
+  g.fillStyle = "#0b0d10"; g.fillRect(0, 0, W, H);
+  const L = 34, B = 14, PW = W - L - 4, PH = H - B - 4;
+  if (!j.p || !j.p.length) { g.fillStyle = "#b9b8b0"; g.font = "11px system-ui"; g.fillText("spectrum: collecting (needs 64 frames)…", L, 20); return; }
+  const fi = j.f.map((f, k) => [f, k]).filter(([f]) => f <= F_MAX), nf = fi.length, nt = j.p.length;
+  const cw = PW / Math.max(1, (j.t[nt - 1] - j.t[0]) / (j.t[1] - j.t[0] || 1) + 1), ch = PH / nf;
+  j.p.forEach((col, ti) => {
+    const x = L + PW + (j.t[ti] / 30) * PW - cw / 2;
+    fi.forEach(([f, k], fj) => {
+      const v = Math.max(0, Math.min(1, (col[k] - DB_LO) / (DB_HI - DB_LO)));
+      g.fillStyle = SRAMP[Math.min(SRAMP.length - 1, Math.floor(v * SRAMP.length))];
+      g.fillRect(x, 2 + PH - (fj + 1) * ch, cw + 0.6, ch + 0.6);
+    });
+  });
+  g.fillStyle = "#8a8984"; g.font = "10px system-ui";
+  for (const f of [0, 2, 5, 10]) { const y = 2 + PH - (f / F_MAX) * PH; g.fillText(f + " Hz", 2, Math.max(10, y + 3)); }
+  g.fillText("-30 s", L, H - 2); g.fillText("now", W - 24, H - 2);
+  g.fillStyle = "#b9b8b0"; g.fillText(`board ${i + 1} spectrum · bright at 0.3-5 Hz = body movement · dark = still/empty`, L + 40, H - 2);
+}
+setInterval(() => { spec(0); spec(1); }, 1000); spec(0); spec(1);
+addEventListener("resize", drawTl);
+loadTl(); setInterval(loadTl, 30000); states(); setInterval(states, 500);
+</script>
+</body>
+</html>

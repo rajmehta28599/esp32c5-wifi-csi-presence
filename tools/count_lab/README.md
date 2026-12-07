@@ -24,12 +24,25 @@ seats. Seat clicks are kept for when more nodes are added.
 | `js11_to_log.py` | writes a session's JS11 detect lines and labels as a log for `tools/session_score.py` (presence scoring, below) |
 | `range_map.py` | a measured disturbance map from a walk-test session: how much the CSI moved while one person moved at each spot (below) |
 | `range_dashboard.py` + `range_dashboard.html` | one page for every board: placement, each link's model zone, each board's live `dist`, and every board's measured map (below) |
-| `flog_export.py` | a Step 11 flash-log dump (`esptool read-flash 0x210000 0x5F0000`, CONFIG_CSI_FLASH_LOG, DECISIONS D-179) to a session folder: JS11 rebuilt exactly, sparse CS11 frames, `--empty-window` for ASSUMED empty labels |
+| `live_view.sh` | `bash tools/count_lab/live_view.sh [start\|stop\|status]`: one `lab_server.py` per board in `~/.config/esp32c5_csi/boards`, the range page (8820) and the presence page (8830). The computer must be on the boards' network. Stop it before a calibration: the stream is extra traffic |
+| `flog_export.py` | a Step 11 flash-log dump (`esptool read-flash 0x210000 0x5F0000`, CONFIG_CSI_FLASH_LOG, DECISIONS D-179) to a session folder: JS11 rebuilt exactly, sparse CS11 frames, `--empty-window` for ASSUMED empty labels; since D-184 also record types 7 (detect line with the re-anchor shadow), 8 (BASE: the calibration's numbers) and 9 (re-anchor events), see *Baseline and re-anchor shadow* below. Logs without them export byte for byte as before |
 | `presence_dashboard.py` + `presence_dashboard.html` | one page for every board (`127.0.0.1:8830`): room verdict, per-board status, motion/deviation timelines, CSI waterfall, overnight shares from `flog_export.py` sessions incl. the D-180 shadow debounce table. Detector output, **not an accuracy** |
 | `flog_fetch.py` | downloads a board's flash log over Wi-Fi (`--board-mac MAC OUT.bin`, then `flog_export.py`); needs a firmware built with `CSI_FLASH_LOG_DL_KEY` and the same key in `~/.config/esp32c5_csi/flog.key`, mode 600 (DECISIONS D-182). Not encrypted on the network; don't run it while a board calibrates |
-| `board_ctl.py` | a board over Wi-Fi, no cable: `status`, `logs` (download + export + report), `calibrate --at HH:MM` (empty room), `upload FIRMWARE.bin`, `reboot`; firmware built with `CSI_REMOTE_CTL` (DECISIONS D-183), same key file, boards listed in `~/.config/esp32c5_csi/boards` |
-| `shadow_report.py` | per-N report from shadow-debounce logs (D-180): bit-0 self-check, blips in an assumed-empty window, onset delay and missed episodes outside it; says which nights it scored and when the newest is missing. Not an accuracy |
-| `test_count_lab.py` | host tests: `python3 -m unittest tools/count_lab/test_count_lab.py -v` (88 on 2026-12-04) |
+| `board_ctl.py` | a board over Wi-Fi, no cable: `status`, `logs` (download + export + report), `calibrate --at HH:MM` (empty room), `upload FIRMWARE.bin`, `reboot`, `identify` (D-186 RGB LED); firmware built with `CSI_REMOTE_CTL` (DECISIONS D-183), same key file, boards listed in `~/.config/esp32c5_csi/boards`; since D-184 `status` adds one line with the baseline's M and D mean +/- std, its subcarrier count and the re-anchor shadow's L and S, and the flash ring holds about 14 h instead of 16.6 h (estimate): run `logs` within about 14 h of the night's start (*Baseline and re-anchor shadow* below) |
+| `shadow_report.py` | per-N report from shadow-debounce logs (D-180): bit-0 self-check, blips in an assumed-empty window, onset delay and missed episodes outside it; says which nights it scored and when the newest is missing. Not an accuracy; since D-184 a *Re-anchor shadow* section when the log has one |
+| `pir_view.html` | `/pir` on the presence dashboard (`http://localhost:8830/pir`): each board used like a PIR, MOTION while a detect line's motion peak (`m_max`) reached 5 sigma in the last 5 s, a 2-min strip of those readings, optional beep. Movement only; needs `lab_server.py` with `m_hist` (2026-12-07) |
+| `field3d.html` | `/3d` on the range dashboard (`http://localhost:8820/3d`): the AP, the boards and each link's first Fresnel ellipsoid in 3D (positions from the 2D floor plan, heights assumed AP 2.4 m / boards 0.8 m), frames flowing AP -> board, zone fill and pulse from the live motion score vs the sensitivity slider (shared with `/pir`), a motion column per board, and a **motion cloud** (model estimate, on by default): per 0.25 m floor cell, fit = product over links of (u s + (1-u)(1-s)) with s = exp(-excess path / assumed width, slider 0.3-3 m) and u = the link's activation (log scale: half the sensitivity 0, the sensitivity 0.5, twice it 1); columns = activity x fit. Two links can only say near link 1 / near link 2 / both (at the AP) / neither; the peak is a best fit, not a measured position, not validated. Drag to rotate |
+| `csi3d.html` | `/csi3d` on the range dashboard (`http://localhost:8820/csi3d?board=0`): the board's **measured CSI amplitude** in 3D, subcarriers across, time (last 20 s, 10 frames/s) in depth, amplitude as height, colour = distance from each subcarrier's own mean over the window; the firmware's motion score as a ribbon on the same time axis. Data: `lab_server.py` `/api/amp3d` (AP frames of the most common length, full resolution), passed through by `range_dashboard.py`. Raw input, gives no position |
+| `central_map.py`, `central.html` | the **central system** (inside `range_dashboard.py`): every board's highest motion score and `present` per second, 24 h in memory and one JSONL per day (`--record-dir`, default `~/ESP32C5_CSI_logs_local/central/`); the 3D motion cloud for any second (`/api/cloud?t=&thr=&w=`: activation averaged over 6 s, best-fit peak with hysteresis on 0.5 / off 0.35, per-board state moving / still / empty), `/api/timeline`; page `http://localhost:8820/central` = 3D room + both boards' raw-wave surfaces + a 24 h timeline that replays any moment. Model estimate: the figure is a symbol, posture and position are not measured |
+| `auto_learn.py` | learns without labels (D-188): per board the quiet hours (found in the data) and a sensitivity that keeps quiet-hour motion at or below 0.5 %, checked on the later half of the quiet seconds (held out); run by `range_dashboard.py` every 3 h (`/api/learned`, `learned.json`), or `python3 tools/count_lab/auto_learn.py`. Controls false alarms only; a still person is not learned |
+| `/central` details line | per board: link length and first-Fresnel width (floor plan + assumed heights), RSSI → radio-distance range (ASSUMED 20 dBm AP, exponent 2-3), frames/s, dominant movement frequency (`/api/spectrum` `dom_hz`) → reflected-path speed f·λ; channel from the boards (`freq_from`) |
+| `multiref.py` | second detector inside each `lab_server.py` (D-189), after Espressif's esp-radar: per 1 s a jitter (movement) and a wander (distance to the nearest of up to 10 empty-room references); learns the references and levels by itself at quiet times (motion below `auto_learn`'s sensitivity for 30 min, in its quiet hours once they rest on 3 nights; busy-room guard) or on "Train now" (`/central`); files `~/ESP32C5_CSI_logs_local/central/multiref_<board>.json`. Not validated |
+| `room_editor.html` | `/room` on the range dashboard: the room size, walls and furniture, the router's and each board's position (x, z, height y) and angle (0° = +x, clockwise from above; origin = the plan's top-left corner), and candidate spots for a board; "Score candidate spots" calls `/api/placement` (D-190: share of drawn seats / free floor inside each link's zone, strict = 1st Fresnel zone, wide = 1 m; geometry only). Saved in the range dashboard's config (`room`); `/3d` and `/central` use it. Walls and furniture are drawn by the user: the boards do not sense them |
+| `walk_test.py`, `walk_test.html` | `/walk` on the range dashboard (D-191): a guided ~4½-minute test, spoken cues; you stand still and walk in turns (3 × 15 s each) at each board, named by the identify flashes. The server owns the clock and scores your walking against your standing still at the same spot (per-block median/p90, P(walk second > still second), a suggested motion level, reaction and release times in whole seconds); saved to `~/ESP32C5_CSI_logs_local/walktest/`. One run = a contrast in that room, not an accuracy |
+| `/api/spectrum` (`lab_server.py`) | amplitude spectrogram of the last 30 s per board: every AP frame of the main length resampled to 50 Hz, relative amplitude of the 16 most varying subcarriers, Hann STFT 64 / hop 16, mean power in dB; shown under each board on `/central` (0-12.5 Hz, fixed scale -18..+22 dB). Movement = power at 0.3-5 Hz |
+| `ref_ld2410.py` | logs an HLK-LD2410C radar beside a board as a **reference** (read only, one JSON line per second, `~/ESP32C5_CSI_logs_local/ref_ld2410/ref_YYYY-MM-DD.jsonl`); refuses Espressif ports (DECISIONS D-185) |
+| `ref_score.py` | a board's detect lines vs the reference, second by second: agreement, present-while-no-one, empty-while-someone (moving / still), 5-min windows, arrival delay, per hour; also the D-184 shadow bits. Agreement, not accuracy |
+| `test_count_lab.py` | host tests: `python3 -m unittest tools/count_lab/test_count_lab.py -v` (93 on 2026-12-07, 89 on 2026-12-04); Step 11's C module: `bash step11_count_extender/test/run_tests.sh` |
 
 Python 3 with numpy only.
 
@@ -225,6 +238,121 @@ using Server-Sent Events. Headless browsers need this for screenshots.
   for 10 s. Two lab servers aimed at one board take turns every 2 s. With
   the extender on, HELLOs from the extender's own AP subnet are refused.
   Run the lab on a network you trust.
+
+## Baseline and re-anchor shadow (D-184, log only)
+
+Built and host-tested 2026-12-07; **not run on a board yet**. Firmware built
+with it reports the calibration it detects with, and runs a nightly
+re-anchor of `motion_sd` beside the detector without changing `present`, the
+LED or the stream (DECISIONS D-184).
+
+- **Detect lines** gain `ra_L`, `ra_S` (the shadow's offset and scale; 0 and
+  1 until an anchor is applied) and `ra` (bit 0: re-anchored motion or the
+  live static branch, so it equals `present` while L = 0 and S = 1; bit 1:
+  re-anchored motion only; bit 2: raw motion only, the control). Null when
+  the firmware is built without `CSI_REANCHOR_SHADOW`. When L and S return
+  to 0 and 1 the firmware copies the live state into bit 0's (and bit 2's
+  into bit 1's), so the equality should hold on every such line (by
+  design; checked by reading and building only, not run on a board).
+- **`flog_export.py`** writes two extra JS11 line kinds that the board never
+  streams: `"state":"base"` (after every calibration and every accepted
+  stored baseline: `nsub`, `n_selected`, channel, `rate_hz`, `m_mean`,
+  `m_std`, `d_mean`, `d_std`, and after a calibration the mean `rssi_cal` /
+  `nf_cal` of phase B) and `"state":"ranch"` (every 30-min block, anchor,
+  reset and restore). `presence_dashboard.py` skips them, `js11_to_log.py`
+  passes them on as non-detect rows (the scorer only counts those). An older `flog_export.py` skips types 7-9 and so drops every
+  detect line of a new log: export with this one.
+- **`shadow_report.py`** shows, per assumed-empty / assumed-occupied window,
+  the share of lines with `present` and with each `ra` bit, the self-check
+  (bit 0 = `present` while L = 0, S = 1), the BASE records and the anchors.
+  Shares of lines under an assumed occupancy, **not an accuracy**.
+- **`board_ctl.py status`** prints `baseline M ... +/- ..., D ... +/- ...,
+  N subcarriers; re-anchor shadow L ... S ... (log only; last anchor ...)`,
+  or says that the firmware predates D-184 or has no baseline yet. The
+  numbers are those of the board's last BASE record; during a calibration
+  they are still the previous baseline's (`(the previous one: calibrating
+  now)`).
+
+The shadow anchors at most once per local night, after 3 h of quiet 30-min
+blocks between 00:00 and 07:00 local time (`CSI_LOCAL_UTC_OFFSET_MIN`,
+default 330). If the calibration no longer fits (|offset| > 1 or scale
+outside 0.75-1.33) it sets L and S from that night; if it fits, it sets
+L = 0 and S = 1 again (which also undoes an earlier night's L and S). It
+needs the board's clock (SNTP). A person who stays still in the room
+through those hours looks like an empty room to it.
+
+- **Reboots:** the 3-hour run is kept in RAM only. A reboot inside
+  00:00-07:00 (an upload, a brownout, a power blip) starts it again: a
+  reboot at 02:30 gives the anchor at 05:30 at the earliest, a reboot after
+  04:00 none that night (`test_reanchor.c`, `test_reboot_in_window`). Do
+  not upload at night. L, S and the date used survive in NVS.
+- **Reading the log:** type 7 detect records make the flash ring shorter,
+  about 14 h at 2 lines/s instead of about 16.6 h (estimate, not measured;
+  DECISIONS D-184 Limits). With this firmware run `board_ctl.py logs`
+  within about 14 h of the start of the night you want (before about
+  14:00 for a night from 00:00), and check the hours on the first dump.
+
+## PIR view (live demonstration)
+
+`bash tools/count_lab/live_view.sh start`, then open `http://localhost:8830/pir`
+(office network). Each board is shown like a PIR sensor: **MOTION** while any
+detect line of the last 5 s had a motion peak (`m_max`, the highest
+`motion_sd` since the previous line) of 5 sigma or more, the firmware's own
+motion trigger; **NO MOTION** otherwise; **NO DATA** when a board has sent
+nothing for 5 s. `lab_server.py` keeps every detect line of the last 15 s
+(`m_hist` in `/api/state`), so none is missed between the dashboard's 1 s polls.
+
+Each board's tile also shows its live **Wi-Fi signal** (dBm): to tell the
+boards apart without the LED, cover one board with your hand for 10 s,
+three times; only a drop well beyond its own wobble (board 1 moved 5 dB
+untouched on 2026-12-07) that repeats counts. Never unplug or move a board
+to identify it. A **sensitivity slider** per board (3-60 sigma, kept in the
+browser only, the board is not changed) sets the threshold: lower reaches
+further and gives more false alarms. Walk away from a board and note where
+MOTION stops: that is its reach at that setting (a walk-test map is in the
+range view, `http://localhost:8820/`).
+
+With the D-186 firmware the board's own RGB LED shows the same:
+yellow blinking = calibrating, dim green = empty, red = motion, blue =
+present without motion, magenta blinking = no CSI;
+`python3 tools/count_lab/board_ctl.py identify` flashes board 1 white once,
+then board 2 twice (`--together`, `--seconds N`, `--off`).
+
+Like a PIR it ignores a person sitting still (the presence page's static
+branch is not used). It is only as good as the board's calibration: a
+calibration that no longer fits reads above 5 sigma all the time (board 2 on
+2026-12-07 16:00, every reading). Not an accuracy.
+
+## Reference sensor (D-185)
+
+Every board number so far rests on "the office was empty from 00:00 to 08:00".
+An HLK-LD2410C 24 GHz radar beside a board says, every second, whether it sees
+someone, so the board can be compared with something other than a guess.
+
+1. **Wire it** to a USB-to-TTL adapter (3.3 V logic): radar VCC to 5 V, GND to
+   GND, radar TX to adapter RX, radar RX to adapter TX. The radar talks at
+   256000 baud (vendor protocol v1.00, Table 7); check that your adapter
+   supports that rate.
+2. **Place it** next to board 1, facing the same part of the room, and note
+   where (the `--note` text is stored in every file). The radar and its cable
+   change what the board's Wi-Fi link sees: place it on a day, schedule a
+   calibration for that night (`board_ctl.py calibrate --at 04:00`), and do
+   not move it afterwards. Not during nights kept untouched for a drift test.
+3. **Find its port** without opening anything: `python3 tools/count_lab/ref_ld2410.py --list`.
+   The boards show as "ESPRESSIF BOARD - never use"; the tool refuses them.
+4. **Log**: `python3 tools/count_lab/ref_ld2410.py --port /dev/ttyUSB0 --note "beside board 1, facing the desks"`.
+   It prints a status line every minute; "no valid frame yet" means check
+   TX/RX, 5 V and the baud rate. It only listens: the radar keeps its factory
+   settings (6 m, 5 s hold). Keep the laptop awake: a gap is a gap, not "empty".
+5. **Compare** after `board_ctl.py logs`:
+   `python3 tools/count_lab/ref_score.py --ref ~/ESP32C5_CSI_logs_local/ref_ld2410 <export>/b1_session`
+   (add `--from "2026-12-09 10:00" --to ...` for one stretch, `--json` to keep it).
+
+What the comparison means: where the two agree, both are probably right;
+where they disagree, look at that hour. "Board empty while the radar saw only
+a still target" is the number to watch for a person sitting still. The radar
+has its own misses and a different field of view, so none of this is an
+accuracy.
 
 ## Known limits
 

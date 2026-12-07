@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Room editor - room, devices, candidate spots</title>
+<style>
+:root { --bg: #0b0d10; --panel: #14161a; --ink: #eeeeea; --ink2: #b9b8b0; --line: #2f2f2c; --acc: #7fd6e8; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.wrap { display: grid; grid-template-columns: 1fr 340px; gap: 10px; padding: 10px; height: 100vh; box-sizing: border-box; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-height: 0; overflow: auto; }
+h1 { font-size: 17px; margin: 0 0 6px; }
+h2 { font-size: 14px; margin: 12px 0 4px; }
+.muted { color: var(--ink2); font-size: 12px; }
+.tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.btn { background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+.btn[aria-pressed="true"] { border-color: var(--acc); color: var(--acc); }
+.btn.save { border-color: #2f6b3a; color: #7fdc8f; font-weight: 700; }
+canvas { width: 100%; height: calc(100vh - 170px); display: block; background: #101215; border-radius: 8px; cursor: crosshair; }
+label { display: block; margin: 6px 0 2px; font-size: 12px; color: var(--ink2); }
+input[type=number], input[type=text] { width: 100%; box-sizing: border-box; background: #0f1114; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; font: inherit; }
+.row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+#msg { min-height: 18px; margin-top: 6px; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+td, th { padding: 2px 4px; color: var(--ink2); border-bottom: 1px solid var(--line); text-align: left; }
+#list td { cursor: pointer; }
+.good { color: #7fdc8f; } .bad { color: #eb6263; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>Room editor <span class="muted">· room, router, boards and candidate spots. The boards do not sense walls or furniture: you draw them.</span></h1>
+    <div class="tools" id="tools"></div>
+    <canvas id="c" aria-label="Top view of the room: origin, axes, walls, furniture, router, boards and candidate spots"></canvas>
+    <div class="muted">Coordinates in metres: origin (0, 0) = the top-left corner of the plan, <b>x</b> to the right, <b>z</b> down the plan,
+      <b>y</b> = height above the floor. Angle: 0° points along +x, positive turns clockwise seen from above (90° = +z).
+      Wall: press, drag, release. Others: click to place. Select: click, drag to move; R = turn 90°, Delete = remove. Grid 0.5 m.
+      Shaded = where each board's link is sensitive (model, 1 m excess path).</div>
+  </div>
+  <div class="card">
+    <button class="btn save" id="save">Save</button> <a class="btn" href="/central" style="text-decoration:none">Central</a> <a class="btn" href="/3d" style="text-decoration:none">3D</a>
+    <div id="msg" class="muted"></div>
+    <h2>Room size</h2>
+    <div class="row3"><div><label for="sW">width x (m)</label><input id="sW" type="number" step="0.1" min="1" max="50"></div>
+      <div><label for="sD">depth z (m)</label><input id="sD" type="number" step="0.1" min="1" max="50"></div>
+      <div><label for="sH">height (m)</label><input id="sH" type="number" step="0.1" min="2" max="6"></div></div>
+    <div class="muted" id="sizeNote"></div>
+    <div id="props"></div>
+    <h2>Best spot for a board</h2>
+    <div class="muted">Mark the spots where a board could really go (power socket, not inside furniture) with the <b>candidate</b> tool, place the router, Save, then:</div>
+    <button class="btn" id="score" style="margin-top:6px">Score candidate spots</button>
+    <div id="scores" class="muted"></div>
+    <h2>Items (<span id="cnt">0</span>)</h2>
+    <table id="list"></table>
+  </div>
+</div>
+<script>
+"use strict";
+const DEF = {
+  wall:    { w: 2.0, d: 0.12, h: 2.7, color: "#9a9a96" },
+  table:   { w: 1.4, d: 0.7,  h: 0.75, color: "#a0784f" },
+  chair:   { w: 0.5, d: 0.5,  h: 0.9,  color: "#6f5a45" },
+  cabinet: { w: 0.9, d: 0.45, h: 1.8,  color: "#7c7f86" },
+  sofa:    { w: 1.8, d: 0.8,  h: 0.8,  color: "#5d6b7a" },
+  door:    { w: 0.9, d: 0.08, h: 2.1,  color: "#c8a46e" },
+  window:  { w: 1.2, d: 0.08, h: 1.2,  color: "#8fd0e8" },
+  plant:   { w: 0.4, d: 0.4,  h: 1.0,  color: "#4f9a5a" },
+  other:   { w: 0.5, d: 0.5,  h: 0.5,  color: "#b0a0c8" },
+};
+const DEV = { ap: { y: 2.4, color: "#f0efec", name: "router (AP)" }, b1: { y: 0.8, color: "#338ced", name: "board 1" },
+              b2: { y: 0.8, color: "#e76624", name: "board 2" }, candidate: { y: 0.9, color: "#7fdc8f", name: "candidate spot" } };
+let tool = "select", items = [], size = null, devices = { ap: null, boards: [null, null] }, cands = [];
+let sel = null, all = null, dirty = false;   // sel = {kind: "item"|"ap"|"b"|"cand", i}
+const $ = (id) => document.getElementById(id), cv = $("c"), ctx = cv.getContext("2d");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const TOOLS = ["select", ...Object.keys(DEF), "ap", "b1", "b2", "candidate"];
+$("tools").innerHTML = TOOLS.map((t) => `<button class="btn" data-t="${t}" aria-pressed="${t === tool}">${DEV[t] ? DEV[t].name : t}</button>`).join("");
+document.querySelectorAll("#tools .btn").forEach((b) => b.onclick = () => { tool = b.dataset.t; document.querySelectorAll("#tools .btn").forEach((x) => x.setAttribute("aria-pressed", String(x === b))); });
+
+function dims() {
+  if (size) return { W: size.W, D: size.D, from: "entered" };
+  const L = all && all.layout;
+  return L ? { W: L.cols * L.cell_m, D: L.rows * L.cell_m, from: "floor plan (default until you enter it)" } : { W: 6, D: 4, from: "default" };
+}
+// a device's shown position: entered (room) or, if not, the floor-plan cell + assumed height (dashed)
+function devAt(kind, i) {
+  const d = kind === "ap" ? devices.ap : devices.boards[i];
+  if (d) return { ...d, entered: true };
+  const g = all && all.geom;
+  const p = g && (kind === "ap" ? g.ap : g.boards[i]);
+  return p ? { x: p[0], y: p[1], z: p[2], yaw: 0, entered: false } : null;
+}
+function view() {
+  const r = dims(), d = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * d; cv.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
+  const k = Math.min((W - 60) / r.W, (H - 60) / r.D);
+  return { k, ox: 40, oz: 30, r };
+}
+let V = null;
+const S = (x, z) => [V.ox + x * V.k, V.oz + z * V.k];
+const R = (sx, sz) => [(sx - V.ox) / V.k, (sz - V.oz) / V.k];
+function corners(it) {
+  const a = it.rot * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), hw = it.w / 2, hd = it.d / 2;
+  return [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([u, v]) => [it.x + u * c - v * s, it.z + u * s + v * c]);
+}
+function inside(it, x, z) {
+  const a = -it.rot * Math.PI / 180, dx = x - it.x, dz = z - it.z;
+  const u = dx * Math.cos(a) - dz * Math.sin(a), v = dx * Math.sin(a) + dz * Math.cos(a);
+  return Math.abs(u) <= it.w / 2 + 0.05 && Math.abs(v) <= it.d / 2 + 0.05;
+}
+function arrow(x, z, yaw, len, color) {
+  const a = yaw * Math.PI / 180, [x0, z0] = S(x, z), [x1, z1] = S(x + len * Math.cos(a), z + len * Math.sin(a));
+  ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x0, z0); ctx.lineTo(x1, z1); ctx.stroke();
+  const h = 7, b = Math.atan2(z1 - z0, x1 - x0);
+  ctx.beginPath(); ctx.moveTo(x1, z1); ctx.lineTo(x1 - h * Math.cos(b - 0.4), z1 - h * Math.sin(b - 0.4)); ctx.lineTo(x1 - h * Math.cos(b + 0.4), z1 - h * Math.sin(b + 0.4)); ctx.fill();
+}
+function draw(preview) {
+  V = view(); const r = V.r;
+  ctx.clearRect(0, 0, cv.clientWidth, cv.clientHeight);
+  const [x0, z0] = S(0, 0), [x1, z1] = S(r.W, r.D);
+  ctx.fillStyle = "#15181c"; ctx.fillRect(x0, z0, x1 - x0, z1 - z0);
+  ctx.strokeStyle = "#22262b"; ctx.lineWidth = 1;
+  for (let x = 0; x <= r.W + 1e-6; x += 0.5) { const [a] = S(x, 0); ctx.beginPath(); ctx.moveTo(a, z0); ctx.lineTo(a, z1); ctx.stroke(); }
+  for (let z = 0; z <= r.D + 1e-6; z += 0.5) { const [, b] = S(0, z); ctx.beginPath(); ctx.moveTo(x0, b); ctx.lineTo(x1, b); ctx.stroke(); }
+  ctx.strokeStyle = "#3a3f46"; ctx.strokeRect(x0, z0, x1 - x0, z1 - z0);
+  // metre ticks
+  ctx.fillStyle = "#8a8984"; ctx.font = "10px system-ui";
+  for (let x = 0; x <= r.W + 1e-6; x += 1) { const [a] = S(x, 0); ctx.fillText(x.toFixed(0), a - 3, z0 - 4); }
+  for (let z = 1; z <= r.D + 1e-6; z += 1) { const [, b] = S(0, z); ctx.fillText(z.toFixed(0), x0 - 14, b + 3); }
+  // sensitive zones of the current links (excess path <= 1 m, the cloud's default), sampled
+  const ap = devAt("ap");
+  [0, 1].forEach((i) => {
+    const b = devAt("b", i); if (!ap || !b) return;
+    const A = [ap.x, ap.y, ap.z], B = [b.x, b.y, b.z], ab = Math.hypot(A[0] - B[0], A[1] - B[1], A[2] - B[2]);
+    ctx.fillStyle = i ? "rgba(231,102,36,0.10)" : "rgba(51,140,237,0.10)";
+    const st = 0.2;
+    for (let x = st / 2; x < r.W; x += st) for (let z = st / 2; z < r.D; z += st) {
+      const P = [x, 1.0, z], e = Math.hypot(A[0] - P[0], A[1] - P[1], A[2] - P[2]) + Math.hypot(P[0] - B[0], P[1] - B[1], P[2] - B[2]) - ab;
+      if (e <= 1.0) { const [sx, sz] = S(x - st / 2, z - st / 2); ctx.fillRect(sx, sz, st * V.k + 0.5, st * V.k + 0.5); }
+    }
+  });
+  // furniture
+  [...items, ...(preview ? [preview] : [])].forEach((it, i) => {
+    const P = corners(it).map(([x, z]) => S(x, z));
+    ctx.beginPath(); P.forEach((p, j) => j ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath();
+    ctx.fillStyle = (DEF[it.type] || DEF.other).color; ctx.globalAlpha = 0.75; ctx.fill(); ctx.globalAlpha = 1;
+    const on = sel && sel.kind === "item" && sel.i === i;
+    ctx.strokeStyle = on ? "#7fd6e8" : "#0b0d10"; ctx.lineWidth = on ? 2.5 : 1; ctx.stroke();
+    const [cx, cz] = S(it.x, it.z);
+    if (it.type !== "wall" || it.w > 1) { ctx.fillStyle = "#eeeeea"; ctx.font = "11px system-ui"; ctx.textAlign = "center"; ctx.fillText(it.label || it.type, cx, cz + 4); ctx.textAlign = "left"; }
+  });
+  // origin and axes, 0° arrow
+  arrow(0, 0, 0, 0.8, "#eb6263"); arrow(0, 0, 90, 0.8, "#5b9cf0");
+  ctx.fillStyle = "#eb6263"; ctx.font = "bold 11px system-ui"; ctx.fillText("x (0°)", ...S(0.85, 0.1));
+  ctx.fillStyle = "#5b9cf0"; ctx.fillText("z (90°)", ...S(0.05, 1.0));
+  ctx.fillStyle = "#eeeeea"; ctx.fillText("(0, 0)", x0 + 3, z0 + 12);
+  // links + devices
+  [0, 1].forEach((i) => { const b = devAt("b", i); if (ap && b) { const [ax, az] = S(ap.x, ap.z), [bx, bz] = S(b.x, b.z); ctx.strokeStyle = i ? "#e76624" : "#338ced"; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(ax, az); ctx.lineTo(bx, bz); ctx.stroke(); ctx.setLineDash([]); } });
+  const mark = (d, txt, col, on) => {
+    const [x, z] = S(d.x, d.z);
+    ctx.fillStyle = col; ctx.globalAlpha = d.entered ? 1 : 0.45; ctx.beginPath(); ctx.arc(x, z, 8, 0, 7); ctx.fill(); ctx.globalAlpha = 1;
+    if (on) { ctx.strokeStyle = "#7fd6e8"; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(x, z, 11, 0, 7); ctx.stroke(); }
+    if (d.entered) arrow(d.x, d.z, d.yaw, 0.5, col);
+    ctx.fillStyle = "#eeeeea"; ctx.font = "bold 11px system-ui";
+    ctx.fillText(`${txt} (${d.x.toFixed(1)}, ${d.y.toFixed(1)}, ${d.z.toFixed(1)})${d.entered ? " " + d.yaw.toFixed(0) + "°" : " · not entered"}`, x + 12, z - 8);
+  };
+  if (ap) mark(ap, "AP", DEV.ap.color, sel && sel.kind === "ap");
+  [0, 1].forEach((i) => { const b = devAt("b", i); if (b) mark(b, "B" + (i + 1), i ? DEV.b2.color : DEV.b1.color, sel && sel.kind === "b" && sel.i === i); });
+  cands.forEach((c, i) => { const [x, z] = S(c.x, c.z); ctx.strokeStyle = DEV.candidate.color; ctx.lineWidth = 2; ctx.strokeRect(x - 7, z - 7, 14, 14);
+    if (sel && sel.kind === "cand" && sel.i === i) { ctx.strokeStyle = "#7fd6e8"; ctx.strokeRect(x - 10, z - 10, 20, 20); }
+    ctx.fillStyle = DEV.candidate.color; ctx.font = "11px system-ui"; ctx.fillText(c.label || "spot " + (i + 1), x + 10, z + 4); });
+  $("cnt").textContent = items.length;
+}
+function target() {
+  if (!sel) return null;
+  if (sel.kind === "item") return items[sel.i];
+  if (sel.kind === "ap") return devices.ap;
+  if (sel.kind === "b") return devices.boards[sel.i];
+  if (sel.kind === "cand") return cands[sel.i];
+}
+function props() {
+  const o = target();
+  if (!o) { $("props").innerHTML = `<div class="muted" style="margin-top:8px">Select something to edit its numbers.</div>`; return; }
+  const isItem = sel.kind === "item", title = isItem ? o.type : sel.kind === "ap" ? "router (AP)" : sel.kind === "b" ? "board " + (sel.i + 1) : "candidate spot";
+  const f = isItem ? [["label", "text", "name"], ["x", "number", "x (m)"], ["z", "number", "z (m)"], ["w", "number", "width (m)"], ["d", "number", "depth (m)"], ["h", "number", "height (m)"], ["rot", "number", "angle (°)"]]
+    : [["x", "number", "x (m)"], ["y", "number", "height y (m)"], ["z", "number", "z (m)"], ["yaw", "number", "angle (° , 0 = +x)"], ...(sel.kind === "cand" ? [["label", "text", "name (e.g. socket by window)"]] : [])];
+  $("props").innerHTML = `<h2>${esc(title)}</h2>` + f.map(([k, t, l]) => `<label for="p_${k}">${l}</label><input id="p_${k}" type="${t}" step="0.05" value="${esc(o[k])}">`).join("") +
+    `<button class="btn" id="del" style="margin-top:8px">Remove</button>`;
+  f.forEach(([k]) => $("p_" + k).oninput = (e) => { const v = k === "label" ? e.target.value.slice(0, 40) : Number(e.target.value); if (k !== "label" && !isFinite(v)) return; target()[k] = v; changed(); });
+  $("del").onclick = () => { if (sel.kind === "item") items.splice(sel.i, 1); else if (sel.kind === "ap") devices.ap = null; else if (sel.kind === "b") devices.boards[sel.i] = null; else cands.splice(sel.i, 1); sel = null; changed(); props(); };
+}
+function list() {
+  $("list").innerHTML = items.map((it, i) => `<tr data-i="${i}"><td>${esc(it.type)}</td><td>${esc(it.label)}</td><td>${it.w.toFixed(2)}×${it.d.toFixed(2)}×${it.h.toFixed(2)} m</td></tr>`).join("");
+  document.querySelectorAll("#list tr").forEach((tr) => tr.onclick = () => { sel = { kind: "item", i: Number(tr.dataset.i) }; props(); draw(); });
+}
+function sizeUI() {
+  const r = dims();
+  $("sW").value = r.W.toFixed(2); $("sD").value = r.D.toFixed(2); $("sH").value = (size ? size.H : 2.7).toFixed(2);
+  $("sizeNote").textContent = "size: " + r.from;
+}
+["sW", "sD", "sH"].forEach((id) => $(id).oninput = () => { const W = Number($("sW").value), D = Number($("sD").value), H = Number($("sH").value);
+  if (W >= 1 && D >= 1 && H >= 2) { size = { W, D, H }; $("sizeNote").textContent = "size: entered (not saved yet)"; changed(); } });
+function changed() { dirty = true; $("msg").textContent = "not saved yet"; draw(); list(); }
+function hit(x, z) {
+  const near = (d) => d && Math.hypot(d.x - x, d.z - z) * V.k < 12;
+  if (near(devices.ap)) return { kind: "ap" };
+  for (let i = 0; i < 2; i++) if (near(devices.boards[i])) return { kind: "b", i };
+  for (let i = cands.length - 1; i >= 0; i--) if (near(cands[i])) return { kind: "cand", i };
+  for (let i = items.length - 1; i >= 0; i--) if (inside(items[i], x, z)) return { kind: "item", i };
+  return null;
+}
+let down = null, moving = null;
+cv.addEventListener("mousedown", (e) => {
+  const rc = cv.getBoundingClientRect(), [x, z] = R(e.clientX - rc.left, e.clientY - rc.top);
+  const p = { x: +x.toFixed(2), z: +z.toFixed(2) };
+  if (tool === "wall") { down = [x, z]; return; }
+  if (tool === "select") { sel = hit(x, z); const o = target(); if (o) moving = [x - o.x, z - o.z]; props(); draw(); return; }
+  if (tool === "ap") { devices.ap = { ...p, y: DEV.ap.y, yaw: 0 }; sel = { kind: "ap" }; }
+  else if (tool === "b1" || tool === "b2") { const i = tool === "b1" ? 0 : 1; devices.boards[i] = { ...p, y: DEV.b1.y, yaw: 0 }; sel = { kind: "b", i }; }
+  else if (tool === "candidate") { if (cands.length >= 40) return; cands.push({ ...p, y: DEV.candidate.y, yaw: 0, label: "" }); sel = { kind: "cand", i: cands.length - 1 }; }
+  else { const d = DEF[tool]; items.push({ type: tool, ...p, w: d.w, d: d.d, h: d.h, rot: 0, label: "" }); sel = { kind: "item", i: items.length - 1 }; }
+  props(); changed();
+});
+cv.addEventListener("mousemove", (e) => {
+  const rc = cv.getBoundingClientRect(), [x, z] = R(e.clientX - rc.left, e.clientY - rc.top);
+  if (down) { const L = Math.hypot(x - down[0], z - down[1]); if (L > 0.05) draw({ type: "wall", x: (x + down[0]) / 2, z: (z + down[1]) / 2, w: L, d: DEF.wall.d, h: DEF.wall.h, rot: Math.atan2(z - down[1], x - down[0]) * 180 / Math.PI }); }
+  else if (moving && target()) { target().x = +(x - moving[0]).toFixed(2); target().z = +(z - moving[1]).toFixed(2); draw(); }
+});
+addEventListener("mouseup", (e) => {
+  if (down) {
+    const rc = cv.getBoundingClientRect(), [x, z] = R(e.clientX - rc.left, e.clientY - rc.top), L = Math.hypot(x - down[0], z - down[1]);
+    if (L > 0.1) { items.push({ type: "wall", x: +((x + down[0]) / 2).toFixed(2), z: +((z + down[1]) / 2).toFixed(2), w: +L.toFixed(2), d: DEF.wall.d, h: DEF.wall.h, rot: +(Math.atan2(z - down[1], x - down[0]) * 180 / Math.PI).toFixed(1), label: "" }); sel = { kind: "item", i: items.length - 1 }; props(); changed(); }
+    down = null; draw();
+  }
+  if (moving) { moving = null; props(); changed(); }
+});
+addEventListener("keydown", (e) => {
+  const o = target(); if (!o || e.target.tagName === "INPUT") return;
+  if (e.key === "Delete" || e.key === "Backspace") { $("del").click(); }
+  if (e.key === "r" || e.key === "R") { if (sel.kind === "item") o.rot = (o.rot + 90) % 360; else o.yaw = (o.yaw + 90) % 360; props(); changed(); }
+});
+$("save").onclick = async () => {
+  try {
+    const body = { items, devices, candidates: cands, ...(size ? { size } : {}) };
+    const r = await fetch("/api/room", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    load(j); dirty = false; $("msg").textContent = `saved · the 3D map uses it within 5 s`;
+    try { all = await (await fetch("/api/all", { cache: "no-store" })).json(); } catch (e) {}
+    draw();
+  } catch (e) { $("msg").textContent = "not saved: " + e.message; }
+};
+const pct = (v) => v == null ? "-" : Math.round(v * 100) + " %";
+$("score").onclick = async () => {
+  if (dirty) { $("scores").textContent = "save first"; return; }
+  let j; try { j = await (await fetch("/api/placement", { cache: "no-store" })).json(); } catch (e) { $("scores").textContent = "server not reachable"; return; }
+  if (j.error) { $("scores").innerHTML = `<b>${esc(j.error)}</b>: ` + (j.need || []).map(esc).join("; "); return; }
+  const cur = j.current, line = (k) => `seats ${pct(cur[k].seats && cur[k].seats.covered)}, floor ${pct(cur[k].walk && cur[k].walk.covered)}`;
+  const rows = j.candidates.slice().sort((a, b) => ((b.wide.seats || {}).covered || 0) - ((a.wide.seats || {}).covered || 0) || ((b.wide.walk || {}).covered || 0) - ((a.wide.walk || {}).covered || 0));
+  const d = (v, c) => { if (v == null || c == null) return ""; const x = Math.round((v - c) * 100); return x > 0 ? ` <span class="good">+${x}</span>` : x < 0 ? ` <span class="bad">${x}</span>` : ""; };
+  $("scores").innerHTML =
+    `<div style="margin-top:6px">Targets: ${j.targets.seats} drawn seats, ${j.targets.walk} floor points. Now: <b>wide</b> (1 m) ${line("wide")} · <b>strict</b> (1st Fresnel zone, ${(j.limits_m.strict * 100).toFixed(1)} cm excess) ${line("strict")}</div>` +
+    `<table style="margin-top:6px"><tr><th>spot</th><th>for</th><th>seats (wide)</th><th>floor (wide)</th><th>overlap</th><th>seats (strict)</th></tr>` +
+    rows.map((r) => `<tr><td>${esc(r.label || "(" + r.x + ", " + r.z + ")")}</td><td>B${r.for_board}</td><td>${pct(r.wide.seats && r.wide.seats.covered)}${d(r.wide.seats && r.wide.seats.covered, cur.wide.seats && cur.wide.seats.covered)}</td>` +
+      `<td>${pct(r.wide.walk && r.wide.walk.covered)}${d(r.wide.walk && r.wide.walk.covered, cur.wide.walk && cur.wide.walk.covered)}</td><td>${pct((r.wide.seats || r.wide.walk || {}).overlap)}</td><td>${pct(r.strict.seats && r.strict.seats.covered)}</td></tr>`).join("") + `</table>` +
+    `<div style="margin-top:6px">Best (wide): <b>${esc(j.best.wide.label || "(" + j.best.wide.x + ", " + j.best.wide.z + ")")}</b> for board ${j.best.wide.for_board}` +
+    (j.ranking_flips ? ` · <span class="bad">the strict zone ranks a different spot first</span> (${esc(j.best.strict.label || "(" + j.best.strict.x + ", " + j.best.strict.z + ")")}, board ${j.best.strict.for_board}): treat it as close` : " · both zone widths agree") + `</div>` +
+    `<div style="margin-top:6px">Measured at today's spots: ` + j.measured_now.map((m, i) => `board ${i + 1} ${m.rssi == null ? "-" : m.rssi.toFixed(0) + " dBm"}, ${m.rate == null ? "-" : m.rate.toFixed(0) + " frames/s"}`).join(" · ") + `</div>` +
+    `<div style="margin-top:6px">${esc(j.note)}</div>`;
+};
+function load(j) {
+  items = j.items || []; size = j.size || null; cands = j.candidates || [];
+  devices = j.devices || { ap: null, boards: [null, null] };
+  while (devices.boards.length < 2) devices.boards.push(null);
+  sel = null; props(); list(); sizeUI();
+}
+addEventListener("beforeunload", (e) => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+addEventListener("resize", () => draw());
+(async () => {
+  try { all = await (await fetch("/api/all", { cache: "no-store" })).json(); } catch (e) {}
+  try { load(await (await fetch("/api/room", { cache: "no-store" })).json()); } catch (e) { $("msg").textContent = "cannot read the room"; }
+  draw();
+})();
+</script>
+</body>
+</html>

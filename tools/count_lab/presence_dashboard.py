@@ -59,6 +59,7 @@ import socketserver
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -89,6 +90,11 @@ THRESHOLDS = {"motion": 5.0, "release": 2.5, "static": 5.0,
 SHADOW_N = (1, 2, 3, 5, 8)   # main.c SH_N: "sh" bit i = debounce SHADOW_N[i]
 STATE_KEYS = ("rate", "rssi", "rssi_ema", "drops", "reboots", "bad",
               "last_pkt_age", "js_age")
+# PIR view (/pir): the board's own motion trigger, held like a PIR output.
+# motion = a detect line's peak (m_max) >= THRESHOLDS["motion"] within the
+# last PIR_HOLD_S; still people do not show, as with a PIR.
+PIR_HOLD_S = 5.0
+PIR_STRIP_S = 120.0
 
 
 def http_fetch(url, timeout=1.5):
@@ -138,7 +144,9 @@ def summarise_night(session_dir, win=None):
     sh_in = [[0, 0] for _ in SHADOW_N]
     sh_out = [[0, 0] for _ in SHADOW_N]
     for t, kind, _h, p in cr.iter_records(session_dir):
-        if kind != "JS11":
+        if kind != "JS11" or p.get("state") in ("base", "ranch"):
+            # "base" / "ranch" (D-184) exist only in flog_export.py output;
+            # between two detect lines they would read as a new "detect" event
             continue
         first_t = t if first_t is None else first_t
         last_t = t
@@ -223,6 +231,7 @@ class Dashboard:
         self.last_tms = {n: None for n in names}
         self.last_amp_key = {n: None for n in names}
         self.since = {n: None for n in names}          # (verdict, t)
+        self.pir = {}                                  # name -> recent motion peaks
 
     @staticmethod
     def quality_of(js, stream_rate):
@@ -266,6 +275,7 @@ class Dashboard:
                     self._set_since_locked(n, "offline", now)
                 continue
             js = st.get("js") or {}
+            self._pir_add(n, now, st)
             verdict, why = self.verdict_of(js, st.get("js_age"))
             qual, qwhy = self.quality_of(js, st.get("rate"))
             if qual == "poor" and verdict in ("present", "empty"):
@@ -294,6 +304,56 @@ class Dashboard:
                 a = self.amp[n]
                 while a and now - a[0][0] > AMP_S:
                     a.popleft()
+
+    def _pir_add(self, n, now, st):
+        """Record the motion peaks of lab_server's m_hist (every detect line
+        of the last 15 s, [host time, peak]) once each."""
+        mh = st.get("m_hist")
+        if not isinstance(mh, list):
+            return
+        with self.lock:
+            seen = self.pir.setdefault(n, {"t": collections.deque(), "last": None})
+            q = seen["t"]
+            newest = q[-1][0] if q else -1e18
+            for row in mh:
+                t, v = row[0], row[1]
+                if t > newest:
+                    q.append((t, v))
+                    newest = t
+            while q and now - q[0][0] > PIR_STRIP_S:
+                q.popleft()
+
+    def pir_view(self, now=None, thr=None):
+        """thr: optional list of per-board thresholds in sigma (the page's
+        sensitivity sliders; host side only, the board is not changed)."""
+        now = time.time() if now is None else now
+        dflt = THRESHOLDS["motion"]
+        out = []
+        with self.lock:
+            for i, b in enumerate(self.boards):
+                n = b["name"]
+                t_i = thr[i] if thr and i < len(thr) and thr[i] is not None else dflt
+                live = self.live[n]
+                js_age = (live.get("state") or {}).get("js_age") if live.get("ok") else None
+                fresh = js_age is not None and js_age <= STALE_S
+                q = list((self.pir.get(n) or {}).get("t", ()))
+                hits = [t for t, v in q if v >= t_i]
+                last = max(hits) if hits else None
+                recent = [v for t, v in q if now - t <= PIR_HOLD_S]
+                stt = live.get("state") or {}
+                out.append({"name": n, "fresh": fresh, "threshold": t_i,
+                            "rssi": stt.get("rssi") if live.get("ok") else None,
+                            "rssi_avg": stt.get("rssi_ema") if live.get("ok") else None,
+                            "motion": bool(fresh and last is not None and now - last <= PIR_HOLD_S),
+                            "last_motion_age": None if last is None else round(now - last, 1),
+                            "peak_5s": max(recent) if recent else None,
+                            "events": [round(t - now, 1) for t in hits],
+                            "lines": len(q)})
+        fresh = [o for o in out if o["fresh"]]
+        room = ("motion" if any(o["motion"] for o in fresh) else
+                "still" if fresh and len(fresh) == len(out) else "unknown")
+        return {"now": now, "room": room, "boards": out, "threshold": dflt,
+                "hold_s": PIR_HOLD_S, "strip_s": PIR_STRIP_S}
 
     def _set_since_locked(self, n, verdict, now):
         if self.since[n] is None or self.since[n][0] != verdict:
@@ -358,6 +418,7 @@ class Dashboard:
 
 
 PAGE = os.path.join(_HERE, "presence_dashboard.html")
+PIR_PAGE = os.path.join(_HERE, "pir_view.html")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -399,6 +460,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200, f.read(), "text/html; charset=utf-8")
         elif p == "/api/all":
             self._send(200, self.dash.view())
+        elif p == "/pir":
+            with open(PIR_PAGE, "rb") as f:
+                self._send(200, f.read(), "text/html; charset=utf-8")
+        elif p == "/api/pir":
+            q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            thr = None
+            if q.get("thr"):
+                thr = []
+                for x in q["thr"][0].split(",")[:16]:
+                    try:
+                        v = float(x)
+                        thr.append(min(max(v, 1.0), 500.0) if v == v else None)
+                    except ValueError:
+                        thr.append(None)
+            self._send(200, self.dash.pir_view(thr=thr))
         else:
             self._send(404, {"error": "not found"})
 

@@ -33,9 +33,36 @@
  *                                type 6 DETECT3 (2026-12-02, D-181): DETECT2
  *                                  + u16 np, n_rx, n_end, n_inv, f32 mr_max,
  *                                  u8 pk_q, pk_bb, pk_rate, u16 pk_len
+ *                                type 7 DETECT4 (2026-12-07, D-184; with
+ *                                  CSI_REANCHOR_SHADOW, instead of type 6):
+ *                                  DETECT3 + f32 ra_L, f32 ra_S, u8 ra bits
+ *                                type 8 BASE (D-184): u32 t_ms, u8 source
+ *                                  (1 = calibrated now, 0 = stored baseline
+ *                                  accepted), u8 ok, u16 nsub, u16
+ *                                  n_selected, u8 channel, f32 rate_hz,
+ *                                  m_mean, m_std, d_mean, d_std, i8 rssi_cal,
+ *                                  i8 noise_floor_cal (phase B means; 127 =
+ *                                  not known, always for source 0)
+ *                                type 9 RANCH (D-184): u32 t_ms, u32
+ *                                  block_end (unix s; reset/restore: now, 0 =
+ *                                  no clock), u8 kind (0 block, 1 anchor,
+ *                                  2 reset, 3 restore), u8 flags (block /
+ *                                  anchor: 1 quiet, 2 in the 00-07 h window,
+ *                                  4 stale, 8 applied, 16 kept; reset: 1
+ *                                  calibration, 2 nsub change, 4 clock
+ *                                  stepped back), u8 n (valid minutes / run
+ *                                  length), f32 level (anchor: loc), f32
+ *                                  scale (anchor: sc), f32 r_mad, f32 r_med,
+ *                                  f32 L, f32 S (in force after the event)
  * A type 1 record exports without "m_max"/"sh" (as image 5e8171c9 printed
  * it); a build after 2026-12-01 with CSI_MOTION_SHADOW off prints them as
- * null, which the export does not add.
+ * null, which the export does not add. Likewise type 6 exports without the
+ * D-184 keys "ra_L","ra_S","ra", which builds since 2026-12-07 print as
+ * null when CSI_REANCHOR_SHADOW is off. An exporter older than D-184 skips
+ * types 7-9 without a word: on a type 7 log it loses every detect line.
+ * Ring time (estimate, not measured): a type 7 line is 56 bytes with its
+ * length field against 47 for type 6, so at 2 lines/s the ring holds about
+ * 14 h instead of about 16.6 h (D-183).
  * With CONFIG_CSI_REMOTE_CTL (D-183) three more STATE names, remaining -1:
  * "fw-update", "fw-rollback" and "restart" before the restart they cause,
  * and "fw-confirmed".
@@ -75,6 +102,17 @@ void flog_detect3(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
                   float m_max, unsigned shadow_bits,
                   unsigned np, unsigned n_rx, unsigned n_end, unsigned n_inv, float mr_max,
                   unsigned pk_q, unsigned pk_bb, unsigned pk_rate, unsigned pk_len);
+void flog_detect4(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
+                  int level, int rssi, float rate_hz, unsigned nsub,
+                  float m_max, unsigned shadow_bits,
+                  unsigned np, unsigned n_rx, unsigned n_end, unsigned n_inv, float mr_max,
+                  unsigned pk_q, unsigned pk_bb, unsigned pk_rate, unsigned pk_len,
+                  float ra_L, float ra_S, unsigned ra_bits);
+void flog_base(uint32_t t_ms, unsigned source, bool ok, unsigned nsub, unsigned n_selected,
+               unsigned channel, float rate_hz, float m_mean, float m_std, float d_mean,
+               float d_std, int rssi_cal, int nf_cal);
+void flog_ranch(uint32_t t_ms, uint32_t block_end_unix, unsigned kind, unsigned flags, unsigned n,
+                float level_or_loc, float scale_or_sc, float r_mad, float r_med, float L, float S);
 
 /* For the 10 s status line. */
 typedef struct {
@@ -137,6 +175,32 @@ static inline void flog_detect3(uint32_t t_ms, bool present, float motion_sd, fl
     (void)t_ms; (void)present; (void)motion_sd; (void)dev_sd; (void)level; (void)rssi;
     (void)rate_hz; (void)nsub; (void)m_max; (void)shadow_bits; (void)np; (void)n_rx;
     (void)n_end; (void)n_inv; (void)mr_max; (void)pk_q; (void)pk_bb; (void)pk_rate; (void)pk_len;
+}
+static inline void flog_detect4(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
+                                int level, int rssi, float rate_hz, unsigned nsub,
+                                float m_max, unsigned shadow_bits,
+                                unsigned np, unsigned n_rx, unsigned n_end, unsigned n_inv,
+                                float mr_max, unsigned pk_q, unsigned pk_bb, unsigned pk_rate,
+                                unsigned pk_len, float ra_L, float ra_S, unsigned ra_bits)
+{
+    flog_detect3(t_ms, present, motion_sd, dev_sd, level, rssi, rate_hz, nsub, m_max,
+                 shadow_bits, np, n_rx, n_end, n_inv, mr_max, pk_q, pk_bb, pk_rate, pk_len);
+    (void)ra_L; (void)ra_S; (void)ra_bits;
+}
+static inline void flog_base(uint32_t t_ms, unsigned source, bool ok, unsigned nsub,
+                             unsigned n_selected, unsigned channel, float rate_hz, float m_mean,
+                             float m_std, float d_mean, float d_std, int rssi_cal, int nf_cal)
+{
+    (void)t_ms; (void)source; (void)ok; (void)nsub; (void)n_selected; (void)channel;
+    (void)rate_hz; (void)m_mean; (void)m_std; (void)d_mean; (void)d_std; (void)rssi_cal;
+    (void)nf_cal;
+}
+static inline void flog_ranch(uint32_t t_ms, uint32_t block_end_unix, unsigned kind,
+                              unsigned flags, unsigned n, float level_or_loc, float scale_or_sc,
+                              float r_mad, float r_med, float L, float S)
+{
+    (void)t_ms; (void)block_end_unix; (void)kind; (void)flags; (void)n; (void)level_or_loc;
+    (void)scale_or_sc; (void)r_mad; (void)r_med; (void)L; (void)S;
 }
 static inline void flog_detect2(uint32_t t_ms, bool present, float motion_sd, float dev_sd,
                                 int level, int rssi, float rate_hz, unsigned nsub,

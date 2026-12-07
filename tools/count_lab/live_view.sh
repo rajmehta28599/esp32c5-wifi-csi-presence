@@ -33,7 +33,9 @@ start)
   b=()
   for i in "${!names[@]}"; do
     p=$((8811 + i)); d="$ROOT/count_lab"; [ "$i" = 0 ] || d="${d}_b$((i + 1))"
-    run "lab_${names[$i]}" $p lab_server.py --board-mac "${macs[$i]}" --http-port $p --root "$d"
+    run "lab_${names[$i]}" $p lab_server.py --board-mac "${macs[$i]}" --http-port $p --root "$d" \
+      --multiref "$HOME/ESP32C5_CSI_logs_local/central/multiref_${names[$i]}.json" \
+      --learned "$HOME/ESP32C5_CSI_logs_local/central/learned.json" --board-index "$i"
     b+=(--board "board $((i + 1))=http://127.0.0.1:$p")
   done
   sleep 2
@@ -42,6 +44,7 @@ start)
   sleep 1
   echo "range view:    http://localhost:8820/"
   echo "presence view: http://localhost:8830/"
+  echo "CENTRAL:       http://localhost:8820/central  (3D room + waves + 24 h replay)"
   echo "stop with:     bash tools/count_lab/live_view.sh stop" ;;
 stop)
   for f in "$RUN"/*.pid; do

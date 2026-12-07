@@ -76,3 +76,15 @@ GEMINI.local.md
 # ---------------------------------------------------------------------------
 .~lock.*#
 mmwave_iwr_in_building_automation_1.pdf
+
+# ---------------------------------------------------------------------------
+#  Secrets: never in the repo (2026-12-07). Wi-Fi credentials live in the
+#  git-ignored sdkconfig; the flash-log / board-control key and the board list
+#  live in ~/.config/esp32c5_csi/ outside the checkout. These patterns are a
+#  second guard in case a copy lands here.
+# ---------------------------------------------------------------------------
+*.key
+*.pem
+.env
+.env.*
+flog.key

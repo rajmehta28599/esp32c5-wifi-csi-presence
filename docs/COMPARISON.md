@@ -359,7 +359,7 @@ asked for a table of "what they claim, with only ESP32-C5 or with some
 attachments"). **Every number below is the project's own claim (RC)**; none
 is peer-reviewed or measured by a third party, and none was re-run here.
 Videos the user sent on 2026-12-01 were not watched (titles and descriptions
-only); the one by Sgpcard links the repo `sgpcard/wifi-csi`.
+only) and are not named here.
 
 **Hardware column:** "C5 alone" = one ESP32-C5 plus an ordinary router, with
 detection on the chip. Anything else is spelled out.

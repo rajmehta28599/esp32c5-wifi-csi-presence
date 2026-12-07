@@ -132,6 +132,46 @@ menu "ESP32-C5 CSI Human Detector (Step 11: count lab + extender)"
                 rx_ctrl quality flags), "mr_max" (raw, unsmoothed M peak)
                 and that packet's "pk_q", "pk_bb", "pk_rate", "pk_len".
 
+        config CSI_REANCHOR_SHADOW
+            bool "Log a nightly re-anchored motion decision (log only)"
+            default y
+            depends on CSI_MOTION_SHADOW && CSI_JSON_PERIOD_MS >= 375
+            help
+                DECISIONS D-184 (2026-12-07). Watches motion_sd on the
+                detect lines; after three hours of quiet 30-minute blocks
+                between 00:00 and 07:00 local time it decides an offset L
+                and a scale S (once a night; identity when the calibration
+                still fits) and logs, per detect line, "ra_L", "ra_S" and
+                "ra": bit 0 = the presence the detector WOULD report on
+                z = (motion_sd - L) / S with the live thresholds, hold and
+                static branch; bit 1 = the same, motion only; bit 2 = motion
+                only on the raw motion_sd. Flash-log record types 7 and 9;
+                L, S in NVS namespace "csiranc". Feeds nothing: the LED,
+                "present" and the stream are unchanged; the calibration in
+                NVS is never touched. Needs the SNTP clock (no clock = no
+                anchor) and a JSON period of at least 375 ms (the per-minute
+                buffer holds 168 lines). Off: the three keys print as null.
+
+        config CSI_LOCAL_UTC_OFFSET_MIN
+            int "Local time = UTC + this many minutes (re-anchor night window)"
+            default 330
+            range -720 840
+            depends on CSI_REANCHOR_SHADOW
+            help
+                330 = India (UTC+05:30), where both boards ran (2026-12).
+                No daylight-saving rule: set it by hand where clocks change.
+
+        config CSI_REANCHOR_S_REF_X1000
+            int "Empty-room per-minute spread of motion_sd meaning scale 1 (thousandths)"
+            default 905
+            range 100 5000
+            depends on CSI_REANCHOR_SHADOW
+            help
+                0.905: the mean block scale of the two boards on their own
+                calibration night, 2026-12-01 (offline study of 2026-12-07,
+                selfcal/replay.py; D-184). Per-board values 0.98 / 0.83 were
+                tried there as variant V2.
+
         config CSI_STATIC_SIGMA_X100
             int "Static-presence trigger, hundredths of a std dev"
             default 500
@@ -191,6 +231,22 @@ menu "ESP32-C5 CSI Human Detector (Step 11: count lab + extender)"
             bool "Presence LED is active low"
             default n
             depends on CSI_LED_GPIO >= 0
+
+        config CSI_RGB_LED_GPIO
+            int "GPIO of an addressable RGB LED (WS2812) showing the state (-1 to disable)"
+            default -1
+            range -1 48
+            help
+                D-186. ESP32-C5-DevKitC-1: GPIO27 (its user guide). Yellow
+                blinking = calibrating, dim green = empty, red = motion,
+                blue = present without motion, magenta blinking = no CSI,
+                white flashes = "board_ctl.py identify". Display only.
+
+        config CSI_RGB_LED_BRIGHTNESS
+            int "RGB LED brightness (1-255)"
+            default 24
+            range 1 255
+            depends on CSI_RGB_LED_GPIO >= 0
 
         config CSI_BUTTON_GPIO
             int "GPIO for a recalibrate button (-1 to disable)"

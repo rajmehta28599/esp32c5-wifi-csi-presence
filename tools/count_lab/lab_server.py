@@ -98,7 +98,10 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import csi_record as cr  # noqa: E402
+
+MHIST_S = 15.0          # detect-line motion peaks kept for the PIR view
 import range_map  # noqa: E402  (window_dist for the live "dist")
+import multiref  # noqa: E402  (second detector, D-189)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESOLVE_AFTER_S = 20.0   # --board-mac: re-look-up after this long without data
@@ -163,6 +166,15 @@ RATE_WINDOW_S = 5.0
 SSE_HZ = 4.0
 DIST_WIN_S = 1.0      # live "dist": the last second of AP frames
 AMP_BINS = 64
+AMP3D_S = 20.0        # /api/amp3d: full-resolution AP-frame amplitudes kept
+AMP3D_DT = 0.1        # at most 10 rows a second
+MR_LEARNED_EVERY_S = 600  # re-read auto_learn's quiet hours
+SPEC_S = 30.0         # /api/spectrum: every AP frame of the last 30 s (full rate)
+SPEC_FS = 50.0        # resampling rate (Hz) for the spectrogram
+SPEC_WIN = 64         # STFT window (samples, ~1.3 s), Hann
+SPEC_HOP = 16         # hop (~0.32 s)
+DOM_N = 256           # dominant-frequency window (5.1 s at 50 Hz)
+SPEC_TOPK = 16        # subcarriers with the largest relative variation used
 SEQ_REBOOT_GAP = 5000      # a forward jump larger than this = board restart
 MAX_BODY = 64 * 1024
 MAX_COUNT = 50
@@ -178,7 +190,7 @@ def _atomic_json(path: str, obj) -> None:
 
 
 class Source:
-    __slots__ = ("mac", "times", "n", "flags", "rssi", "last", "csi_len")
+    __slots__ = ("mac", "times", "n", "flags", "rssi", "last", "csi_len", "channel")
 
     def __init__(self, mac):
         self.mac = mac
@@ -188,6 +200,7 @@ class Source:
         self.rssi = None
         self.last = 0.0
         self.csi_len = 0
+        self.channel = None
 
 
 class Lab:
@@ -235,6 +248,19 @@ class Lab:
         self.rssi_ema = None
         self.js = None
         self.js_t = 0.0
+        # (host time, motion peak) of every detect line in the last
+        # MHIST_S s: the dashboard's PIR view needs every line, and it polls
+        # once a second while the board sends two lines a second
+        self.mhist = collections.deque()
+        # (host time, csi_len, full amplitude) of AP frames, <= 10/s, last
+        # AMP3D_S: the 3D amplitude view (/api/amp3d)
+        self.amp3d = collections.deque()
+        # (host time, csi_len, full amplitude) of EVERY AP frame, last SPEC_S
+        self.spec = collections.deque()
+        # second detector after Espressif's esp-radar structure (multiref.py, D-189)
+        mr_path = getattr(a, "multiref", None)
+        self.mr = multiref.MultiRef(os.path.expanduser(mr_path) if mr_path else None)
+        self.mr_learned_t = 0.0
         self.hello_sent = 0
         self.hello_err = None
         # per kind, per csi_len: [sum, n]. One row never mixes frame sizes
@@ -389,6 +415,7 @@ class Lab:
                     self.n_js11 += 1
                     self.js = payload
                     self.js_t = now
+                    self._mhist_add_locked(now, payload)
                 try:
                     # a full disk must not end this thread: the board keeps
                     # streaming (hello_loop renews the lease), so say so
@@ -398,6 +425,20 @@ class Lab:
                 except OSError as e:
                     self.write_err += 1
                     self.write_err_msg = str(e)
+
+    def _mhist_add_locked(self, now, js):
+        """Motion peak of a detect line: m_max (the max motion_sd since the
+        previous line, D-180) when the firmware sends it, else motion_sd."""
+        if js.get("state") == "detect":
+            v = js.get("m_max")
+            if not isinstance(v, (int, float)):
+                v = js.get("motion_sd")
+            if isinstance(v, (int, float)):
+                self.mhist.append((now, float(v), 1 if js.get("present") else 0))
+            self.mr.firmware(now, 1 if js.get("present") else 0,
+                             float(v) if isinstance(v, (int, float)) else None)
+        while self.mhist and now - self.mhist[0][0] > MHIST_S:
+            self.mhist.popleft()
 
     def _cs11_locked(self, now, hdr, amp):
         self.n_cs11 += 1
@@ -412,6 +453,7 @@ class Lab:
         src.rssi = hdr["rssi"]
         src.last = now
         src.csi_len = hdr["csi_len"]
+        src.channel = hdr.get("channel")
         self.rssi = hdr["rssi"]
         self.rssi_ema = (hdr["rssi"] if self.rssi_ema is None
                          else 0.9 * self.rssi_ema + 0.1 * hdr["rssi"])
@@ -426,11 +468,137 @@ class Lab:
                     acc[0] += amp
                     acc[1] += 1
 
+    def mr_train(self, b):
+        """POST {"seconds": 30}: the user says the room is empty now."""
+        try:
+            sec = float(b.get("seconds", 30))
+        except (TypeError, ValueError):
+            raise ValueError("seconds must be a number")
+        if not 5 <= sec <= 600:
+            raise ValueError("seconds must be 5-600")
+        with self.lock:
+            self.mr.train(sec)
+            return {"training_s": sec}
+
+    def mr_reset(self):
+        with self.lock:
+            path = self.mr.path
+            self.mr.reset()
+            if path and os.path.isfile(path):
+                os.replace(path, path + ".old")
+            return {"reset": True}
+
+    def _mr_hours_locked(self, now):
+        """auto_learn's quiet hours for this board (central learned.json), if given."""
+        f, i = getattr(self.a, "learned", None), getattr(self.a, "board_index", None)
+        if not f or i is None or now - self.mr_learned_t < MR_LEARNED_EVERY_S:
+            return
+        self.mr_learned_t = now
+        try:
+            with open(os.path.expanduser(f), encoding="utf-8") as fh:
+                b = json.load(fh)["boards"][i]
+            ok = b.get("holdout", {}).get("passed")
+            enough = ok and int(b.get("nights") or 0) >= multiref.MIN_NIGHTS
+            self.mr.learned_hours = tuple(b["quiet_hours"]) if enough else None
+            self.mr.motion_thr = float(b["learned_threshold"]) if ok else None
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            self.mr.learned_hours = self.mr.motion_thr = None
+
     def _dist_add_locked(self, now, csi_len, full):
+        self._mr_hours_locked(now)
+        self.mr.frame(now, csi_len, full)
+        sp = self.spec
+        sp.append((now, csi_len, full))
+        while sp and now - sp[0][0] > SPEC_S:
+            sp.popleft()
+        a3 = self.amp3d
+        if not a3 or now - a3[-1][0] >= AMP3D_DT:
+            a3.append((now, csi_len, full))
+        while a3 and now - a3[0][0] > AMP3D_S:
+            a3.popleft()
         b = self.dist_buf
         b.append((now, csi_len, full))
         while b and now - b[0][0] > DIST_WIN_S:
             b.popleft()
+
+    def amp3d_rows(self, since=0.0, now=None):
+        """AP-frame amplitude rows newer than `since` (host time), of the
+        most common frame length of the last AMP3D_S only (one row never
+        mixes sizes). -> {"len", "nsub", "rows": [[t, [amp per subcarrier]]]}"""
+        now = time.time() if now is None else now
+        with self.lock:
+            rows = [(t, ln, a) for t, ln, a in self.amp3d if now - t <= AMP3D_S]
+        if not rows:
+            return {"len": None, "nsub": 0, "rows": []}
+        main = collections.Counter(ln for _, ln, _ in rows).most_common(1)[0][0]
+        out = [[round(t, 3), [round(float(x), 1) for x in a]]
+               for t, ln, a in rows if ln == main and round(t, 3) > since]   # as sent: no repeats
+        return {"len": main, "nsub": len(out[-1][1]) if out else 0, "rows": out}
+
+    def spectrum(self, now=None):
+        """Amplitude spectrogram of the last SPEC_S: frames of the most
+        common length, resampled to SPEC_FS; per subcarrier the relative
+        amplitude a/mean - 1; the SPEC_TOPK subcarriers with the largest
+        variation; Hann STFT; power averaged over them, in dB.
+        -> {"f": Hz, "t": seconds before now (window centre), "p": [[dB per f] per t], "n": frames}
+        Movement shows as power at 0.3-5 Hz; an empty room stays near the floor."""
+        now = time.time() if now is None else now
+        with self.lock:
+            rows = [(t, ln, a) for t, ln, a in self.spec if now - t <= SPEC_S]
+        empty = {"f": [], "t": [], "p": [], "n": len(rows), "fs": SPEC_FS}
+        if len(rows) < SPEC_WIN:
+            return empty
+        main = collections.Counter(ln for _, ln, _ in rows).most_common(1)[0][0]
+        rows = [(t, a) for t, ln, a in rows if ln == main]
+        if len(rows) < SPEC_WIN:
+            return empty
+        ts = np.array([t for t, _ in rows])
+        A = np.stack([a for _, a in rows]).astype(np.float64)      # frames x subcarriers
+        mu = A.mean(axis=0)
+        ok = mu > 1.0                                              # skip null / guard tones
+        if ok.sum() < 4:
+            return empty
+        R = A[:, ok] / mu[ok] - 1.0
+        k = min(SPEC_TOPK, R.shape[1])
+        R = R[:, np.argsort(R.std(axis=0))[-k:]]
+        grid = np.arange(ts[0], ts[-1], 1.0 / SPEC_FS)
+        if len(grid) < SPEC_WIN:
+            return empty
+        X = np.stack([np.interp(grid, ts, R[:, j]) for j in range(k)], axis=1)
+        X -= X.mean(axis=0)
+        win = np.hanning(SPEC_WIN)[:, None]
+        cols, centres = [], []
+        for s0 in range(0, len(grid) - SPEC_WIN + 1, SPEC_HOP):
+            seg = X[s0:s0 + SPEC_WIN] * win
+            P = (np.abs(np.fft.rfft(seg, axis=0)) ** 2).mean(axis=1)
+            cols.append(10.0 * np.log10(P + 1e-9))
+            centres.append(grid[s0 + SPEC_WIN // 2])
+        f = np.fft.rfftfreq(SPEC_WIN, 1.0 / SPEC_FS)
+        # dominant movement frequency: its own window of the last DOM_N samples
+        # (5.1 s, 0.2 Hz resolution), each subcarrier linearly detrended (a slow
+        # drift otherwise leaks into the lowest bins and reads as ~0.8 Hz
+        # "movement": found 2026-12-07), Hann; searched 0.5-12 Hz; must stand
+        # >= 6 dB above the 10-25 Hz floor, else None
+        dom_hz, above = None, None
+        if len(grid) >= DOM_N:
+            seg = X[-DOM_N:]
+            tt = np.arange(DOM_N, dtype=np.float64)
+            A_ = np.vstack([tt, np.ones(DOM_N)]).T
+            coef, *_ = np.linalg.lstsq(A_, seg, rcond=None)
+            seg = (seg - A_ @ coef) * np.hanning(DOM_N)[:, None]
+            P2 = (np.abs(np.fft.rfft(seg, axis=0)) ** 2).mean(axis=1)
+            f2 = np.fft.rfftfreq(DOM_N, 1.0 / SPEC_FS)
+            Pd = 10.0 * np.log10(P2 + 1e-9)
+            band = (f2 >= 0.5) & (f2 <= 12.0)
+            floor = float(np.median(Pd[f2 >= 10.0]))
+            kb = int(np.argmax(np.where(band, Pd, -1e9)))
+            above = float(Pd[kb] - floor)
+            dom_hz = round(float(f2[kb]), 2) if above >= 6.0 else None
+        return {"dom_hz": dom_hz, "dom_db": None if above is None else round(above, 1),
+                "f": [round(float(x), 3) for x in f],
+                "t": [round(float(c - now), 2) for c in centres],
+                "p": [[round(float(v), 1) for v in c] for c in cols],
+                "n": len(rows), "fs": SPEC_FS, "len": main}
 
     def live_dist(self, now=None):
         """(dist, csi_len, n): range_map.window_dist over the AP frames of
@@ -719,7 +887,7 @@ class Lab:
                 srcs.append({"mac": s.mac, "rate": round(self._rate(s.times,
                                                                     now), 1),
                              "n": s.n, "flags": s.flags, "rssi": s.rssi,
-                             "csi_len": s.csi_len,
+                             "csi_len": s.csi_len, "channel": s.channel,
                              "age": round(now - s.last, 1)})
             snap = {
                 "now": now,
@@ -746,6 +914,12 @@ class Lab:
                 "write_err": self.write_err,
                 "write_err_msg": self.write_err_msg,
                 "dist": dist, "dist_len": dist_len, "dist_n": dist_n,
+                # [host unix time, motion peak] per detect line, newest
+                # last (the dashboards run on this host: same clock)
+                # (third element: the line's "present", since 2026-12-07)
+                "m_hist": [[round(t, 3), round(v, 2), p] for t, v, p in self.mhist
+                           if now - t <= MHIST_S],
+                "mr": self.mr.status(),
             }
             if take_amp:
                 by_len = self.amp_acc["det"] or self.amp_acc["all"]
@@ -862,6 +1036,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self._send(200, f.read(), "text/html; charset=utf-8")
             elif path == "/api/state":
                 self._send(200, self.lab.make_snapshot())
+            elif path == "/api/spectrum":
+                self._send(200, self.lab.spectrum())
+            elif path == "/api/amp3d":
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                try:
+                    since = float(q.get("since", ["0"])[0])
+                except ValueError:
+                    since = 0.0
+                self._send(200, self.lab.amp3d_rows(since if since == since else 0.0))
             elif path == "/api/layout":
                 with self.lab.lock:
                     lay = self.lab.layout
@@ -929,6 +1112,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/api/session/stop": lambda b: lab.stop_session(),
             "/api/label": lab.post_label,
             "/api/undo": lambda b: lab.undo(),
+            "/api/multiref/train": lab.mr_train,
+            "/api/multiref/reset": lambda b: lab.mr_reset(),
         }
         if path in routes:
             try:
@@ -982,6 +1167,10 @@ def main(argv=None):
                          "password)")
     ap.add_argument("--udp-port", type=int, default=0)
     ap.add_argument("--root", default="~/ESP32C5_CSI_logs/count_lab")
+    ap.add_argument("--multiref", default=None,
+                    help="file for the second detector's empty-room references (D-189); none = in memory only")
+    ap.add_argument("--learned", default=None, help="auto_learn's learned.json (quiet hours per board)")
+    ap.add_argument("--board-index", type=int, default=None, help="this board's index in --learned")
     a = ap.parse_args(argv)
     if not a.board and not a.board_mac:
         ap.error("give --board IP, --board-mac MAC, or both")

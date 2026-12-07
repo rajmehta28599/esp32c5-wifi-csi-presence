@@ -2380,6 +2380,9 @@ home. Step 11 can keep the night itself (DECISIONS D-179, D-180):
 | `CSI_REMOTE_CTL` | n | the same port also takes firmware updates, a calibration at a clock time and a restart (DECISIONS D-183). Needs the key, `partitions_ota8m.csv` and one USB flash of bootloader and partition table |
 | `CSI_CAL_LEAVE_ROOM_S` | 10 | now up to 43200 s: 18000 = calibrate 5 h after power-up (and after a button press) |
 | `CSI_MOTION_SHADOW` | n | log only: adds `"m_max"` and `"sh"` to the detect line (`null` when off): the presence the detector would report if motion needed N = 1, 2, 3, 5, 8 packets in a row; bit 0 equals `present` |
+| `CSI_REANCHOR_SHADOW` | y (only with `CSI_MOTION_SHADOW` and `CSI_JSON_PERIOD_MS` >= 375) | log only (DECISIONS D-184, 2026-12-07, not run on a board): a nightly re-anchor of `motion_sd` after 3 quiet hours in 00:00-07:00 local time, applied to a shadow decision only; adds `"ra_L"`, `"ra_S"`, `"ra"` (`null` when off) and flash records 7 and 9; needs the clock (SNTP) |
+| `CSI_LOCAL_UTC_OFFSET_MIN` | 330 | local time for the re-anchor's night window and 30-min blocks (UTC+05:30; no daylight-saving rule) |
+| `CSI_REANCHOR_S_REF_X1000` | 905 | the per-minute spread of `motion_sd` taken as scale 1 (0.905 = the mean block spread of both boards on their 2026-12-01 calibration night, offline study) |
 
 Read and convert a board's log (the port opens a reset; check `fuser` first):
 
@@ -2448,6 +2451,17 @@ share of "present" lines in that window, not an accuracy.
 * **Direction of movement** — correlate which subcarriers change first.
 * **Web dashboard** — add `esp_http_server` and serve the JSON over Wi-Fi.
 * **MQTT / Home Assistant** — publish the JSON to a broker.
+
+**Help, community, open-source projects to learn from, and the complete path
+from a first board to a measured detector:**
+[`docs/COMMUNITY.md`](docs/COMMUNITY.md). To contribute:
+[`CONTRIBUTING.md`](CONTRIBUTING.md); secrets and security:
+[`SECURITY.md`](SECURITY.md).
+
+## Licence
+
+MIT ([`LICENSE`](LICENSE)), from 2026-12-07. Third-party projects and datasets
+named in the docs keep their own licences ([`docs/COMMUNITY.md`](docs/COMMUNITY.md) §2).
 
 ## References
 

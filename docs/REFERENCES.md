@@ -688,9 +688,6 @@ self-reported; none are independently validated.
   model and a reference device.
 * **Espressif video: "ESP-CSI: Transforming Wi-Fi into a Sensing Platform"** —
   <https://www.youtube.com/watch?v=JjdpzM6zVJ8>
-* **Espressif video: "ESP-WIFI-CSI: Espressif's Human-Detection Solution"** —
-  <https://www.youtube.com/watch?v=tFxKUzEDSdw> — an ESP lamp + router demo.
-  *(Video metadata could not be fetched; dates unverified.)*
 * **Hackster: "ESP-CSI: DIY WiFi Human Presence Detection"** —
   <https://www.hackster.io/limengdu0117/esp-csi-diy-wifi-human-presence-detection-f80508>
   *(Returned HTTP 403 to automated fetch — listed unread, contents unverified.)*
