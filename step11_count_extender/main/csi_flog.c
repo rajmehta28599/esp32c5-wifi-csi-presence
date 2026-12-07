@@ -7,6 +7,7 @@
  * record, it never waits). Only the writer task touches the sector buffer
  * and the flash.
  */
+#include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
 #include <sys/time.h>
@@ -84,6 +85,7 @@ static flog_item_t s_cb_item;              /* Wi-Fi task only               */
 static flog_item_t s_pl_item;              /* pipeline task only            */
 static int64_t     s_next_csi_us;          /* Wi-Fi task only               */
 static uint32_t    s_csi_seq;              /* Wi-Fi task only               */
+static volatile uint32_t s_flushes;        /* flush requests served         */
 
 /* zlib / IEEE CRC-32, bitwise: one sector every ~50 s, so speed is moot,
  * and Python's zlib.crc32 checks it without any guesswork about ROM CRC
@@ -160,6 +162,11 @@ static void writer_task(void *arg)
         }
         if (!s_on) {
             continue;                   /* drain, so producers never block */
+        }
+        if (s_rx.n == 0) {              /* flog_event: write out what is here */
+            flush_sector();
+            s_flushes++;
+            continue;
         }
         uint32_t need = 2u + s_rx.n;
         if (FLOG_HDR + s_used + need > FLOG_SECTOR) {
@@ -392,6 +399,38 @@ void flog_state(uint32_t t_ms, const char *name, int remaining_s)
     memcpy(it->b + 10, name, len);
     it->n = (uint16_t)(10 + len);
     post(it);
+}
+
+void flog_event(const char *name)
+{
+    if (!s_on || !s_q) {
+        return;
+    }
+    flog_item_t *it = malloc(sizeof(*it));
+    if (!it) {
+        return;
+    }
+    uint32_t t_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    int32_t  rem = -1;
+    size_t   len = strlen(name);
+    if (len > 32) len = 32;
+    it->b[0] = REC_STATE;
+    memcpy(it->b + 1, &t_ms, 4);
+    memcpy(it->b + 5, &rem, 4);
+    it->b[9] = (uint8_t)len;
+    memcpy(it->b + 10, name, len);
+    it->n = (uint16_t)(10 + len);
+    uint32_t before = s_flushes;
+    if (xQueueSend(s_q, it, pdMS_TO_TICKS(500)) != pdTRUE) {
+        s_lost++;
+    }
+    it->n = 0;
+    if (xQueueSend(s_q, it, pdMS_TO_TICKS(500)) == pdTRUE) {
+        for (int i = 0; i < 100 && s_flushes == before; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    free(it);
 }
 
 void flog_get_stats(flog_stats_t *out)

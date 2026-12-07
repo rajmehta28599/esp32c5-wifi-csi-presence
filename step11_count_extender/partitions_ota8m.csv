@@ -1,0 +1,13 @@
+# Step 11 with the rolling flash log AND firmware updates over Wi-Fi
+# (CONFIG_CSI_REMOTE_CTL, DECISIONS D-183), 8 MB flash. NVS stays at 0x9000 and
+# the first app slot at 0x10000, as in partitions_log8m.csv. Two app slots of
+# 1.25 MB, then "csilog" (1390 sectors, ~16.6 h at 42.9 s a sector, measured
+# 2026-12-04); otadata sits at the end because 0xf000-0x10000 holds only phy_init.
+# Changing this table needs USB: erase 0x7FE000 (0x2000) when it is first written.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+ota_0,    app,  ota_0,   0x10000,  0x140000,
+ota_1,    app,  ota_1,   0x150000, 0x140000,
+csilog,   data, 0x40,    0x290000, 0x56E000,
+otadata,  data, ota,     0x7FE000, 0x2000,

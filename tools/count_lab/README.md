@@ -27,8 +27,9 @@ seats. Seat clicks are kept for when more nodes are added.
 | `flog_export.py` | a Step 11 flash-log dump (`esptool read-flash 0x210000 0x5F0000`, CONFIG_CSI_FLASH_LOG, DECISIONS D-179) to a session folder: JS11 rebuilt exactly, sparse CS11 frames, `--empty-window` for ASSUMED empty labels |
 | `presence_dashboard.py` + `presence_dashboard.html` | one page for every board (`127.0.0.1:8830`): room verdict, per-board status, motion/deviation timelines, CSI waterfall, overnight shares from `flog_export.py` sessions incl. the D-180 shadow debounce table. Detector output, **not an accuracy** |
 | `flog_fetch.py` | downloads a board's flash log over Wi-Fi (`--board-mac MAC OUT.bin`, then `flog_export.py`); needs a firmware built with `CSI_FLASH_LOG_DL_KEY` and the same key in `~/.config/esp32c5_csi/flog.key`, mode 600 (DECISIONS D-182). Not encrypted on the network; don't run it while a board calibrates |
+| `board_ctl.py` | a board over Wi-Fi, no cable: `status`, `logs` (download + export + report), `calibrate --at HH:MM` (empty room), `upload FIRMWARE.bin`, `reboot`; firmware built with `CSI_REMOTE_CTL` (DECISIONS D-183), same key file, boards listed in `~/.config/esp32c5_csi/boards` |
 | `shadow_report.py` | per-N report from shadow-debounce logs (D-180): bit-0 self-check, blips in an assumed-empty window, onset delay and missed episodes outside it; says which nights it scored and when the newest is missing. Not an accuracy |
-| `test_count_lab.py` | host tests: `python3 -m unittest tools/count_lab/test_count_lab.py -v` (84 on 2026-12-04) |
+| `test_count_lab.py` | host tests: `python3 -m unittest tools/count_lab/test_count_lab.py -v` (88 on 2026-12-04) |
 
 Python 3 with numpy only.
 

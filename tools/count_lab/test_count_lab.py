@@ -14,6 +14,8 @@ round-trip correctly; it says nothing about counting people in a real room.
 
 import contextlib
 import io
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -47,6 +49,7 @@ import flog_export  # noqa: E402
 import flog_fetch  # noqa: E402
 import presence_dashboard  # noqa: E402
 import shadow_report  # noqa: E402
+import board_ctl  # noqa: E402
 
 HDR = struct.Struct("<4sBBHIQbbBB6sBB")
 AP_MAC = bytes.fromhex("aabbccddeeff")
@@ -1725,6 +1728,171 @@ class FakeLogBoard:
 
     def close(self):
         self.ls.close()
+
+
+class FakeCtlBoard:
+    """A stand-in for csi_ctl.c, written from csi_ctl.h. after_update: what
+    the restarted board is: "new", "old" (rolled back) or "deaf" (no CSI)."""
+    MAC = "d0cf13e0023c"
+
+    def __init__(self, key, elf, after_update="new"):
+        self.key, self.after = key.encode(), after_update
+        self.image, self.bodies, self.wire, self.n = None, [], b"", 0
+        self.st = {"ctl": 1, "version": "x", "elf": elf, "slot": "ota_0", "slot_size": 1310720,
+                   "unconfirmed": 0, "confirm_left_s": 0, "uptime_s": 9, "reset": 1,
+                   "clock": int(time.time()), "phase": "detect", "remaining_s": -1, "busy": 0, "csi": 1,
+                   "present": 0, "motion_sd": 0.1, "dev_sd": 0.2, "nsub": 240, "rssi": -50,
+                   "rate_hz": 42.0, "heap": 90000, "heap_min": 80000, "log_on": 1, "log_sectors": 1390,
+                   "log_seq": 5, "log_lost": 0, "log_errors": 0, "cal_at": 0, "cal_until": 0,
+                   "cal_last": 0, "cal_result": "none", "stack": 4000}
+        self.ls = socket.create_server(("127.0.0.1", 0))
+        self.port = self.ls.getsockname()[1]
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def close(self):
+        self.ls.close()
+
+    def _mac(self, text):
+        return hmac.new(self.key, text.encode(), hashlib.sha256)
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return
+            with c, c.makefile("rb") as f:
+                c.settimeout(5)
+                try:
+                    self._serve(c, f)
+                except (OSError, ValueError):
+                    pass
+
+    def _serve(self, c, f):
+        self.n += 1
+        nonce = "%032x" % self.n
+        c.sendall(f"CL11DL 1 {nonce} {self.MAC} 1390\n".encode())
+        line = f.readline(256).decode()
+        if not line:
+            return
+        _cmd, cn, proof, body = line[:-1].split(" ", 3)
+        if proof != self._mac(f"CL11CTL1|{nonce}|{cn}|{self.MAC}|{body}").hexdigest():
+            c.sendall(b"DENIED\n")
+            return
+        self.bodies.append(body)
+        w = body.split()
+        if w[0] == "status":
+            c.sendall(b"OK " + json.dumps(self.st).encode() + b"\n")
+        elif w[0] == "confirm":
+            self.st["unconfirmed"] = 0
+            c.sendall(b'OK {"unconfirmed":0}\n')
+        elif w[0] == "cal":
+            self.st.update(cal_at=int(w[1]), cal_until=int(w[2]))
+            c.sendall(b'OK {"cal_at":%d,"cal_until":%d}\n' % (int(w[1]), int(w[2])))
+        elif w[0] == "fw":
+            c.sendall(b"READY\n")
+            self.wire = f.read(int(w[1]))
+            ek = self._mac(f"CL11CTL1|enc|{nonce}|{cn}|{self.MAC}|{w[2]}").digest()
+            out = bytearray()
+            for i in range(0, len(self.wire), 32):
+                ks = hmac.new(ek, struct.pack("<I", i // 32), hashlib.sha256).digest()
+                out += bytes(x ^ y for x, y in zip(self.wire[i:i + 32], ks))
+            if hashlib.sha256(out).hexdigest() != w[2]:
+                c.sendall(b"ERR SHA-256 does not match\n")
+                return
+            self.image = bytes(out)
+            c.sendall(b'OK {"slot":"ota_1"}\n')
+            if self.after != "old":
+                self.st.update(elf=board_ctl.image_info(self.image)["elf"], slot="ota_1", unconfirmed=1,
+                               csi=int(self.after != "deaf"))
+
+
+class TestBoardCtl(TmpDirCase):
+    KEY = "0123456789abcdef0123456789abcdef"
+
+    def setUp(self):
+        super().setUp()
+        self.keyfile = os.path.join(self.tmp, "k")
+        with open(self.keyfile, "w") as f:
+            f.write(self.KEY + "\n")
+        os.chmod(self.keyfile, 0o600)
+
+    def _image(self, chip=23, project=b"step11_count_extender", mark=b"CL11CTL1|", key=None, elf=0xAB):
+        d = bytearray(40000)
+        d[0] = 0xE9
+        struct.pack_into("<H", d, 12, chip)
+        struct.pack_into("<I", d, 32, 0xABCD5432)
+        d[32 + 48:32 + 48 + len(project)] = project
+        d[32 + 144:32 + 176] = bytes([elf]) * 32
+        d[1000:1000 + len(mark)] = mark
+        k = (self.KEY if key is None else key).encode()
+        d[2000:2000 + len(k)] = k
+        return bytes(d)
+
+    def _run(self, board, *args):
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            rc = board_ctl.main(list(args) + ["--board", "127.0.0.1", "--port", str(board.port),
+                                              "--key-file", self.keyfile])
+        return rc, o.getvalue() + e.getvalue()
+
+    def _board(self, *a, **kw):
+        b = FakeCtlBoard(*a, **kw)
+        self.addCleanup(b.close)
+        return b
+
+    def _upload(self, board, data, *extra):
+        path = os.path.join(self.tmp, "fw.bin")
+        with open(path, "wb") as f:
+            f.write(data)
+        return self._run(board, "upload", path, "--settle", "0", "--wait", "1", *extra)
+
+    def test_upload_is_encrypted_checked_and_confirmed(self):
+        b, img = self._board(self.KEY, "11" * 32), self._image()
+        rc, text = self._upload(b, img)
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(b.image, img)
+        self.assertNotIn(self.KEY.encode(), b.wire)        # the image holds the key
+        self.assertNotIn(b"step11", b.wire)
+        self.assertIn("confirm", b.bodies)
+        self.assertIn("confirmed", text)
+        n = len(b.bodies)
+        self.assertIn("already runs", self._upload(b, img)[1])
+        self.assertEqual(b.bodies[n:], ["status"])
+
+    def test_bad_new_firmware_is_never_confirmed(self):
+        for after, word in (("old", "went back"), ("deaf", "no CSI")):
+            b = self._board(self.KEY, "11" * 32, after)
+            rc, text = self._upload(b, self._image())
+            self.assertEqual(rc, 1)
+            self.assertIn(word, text)
+            self.assertNotIn("confirm", b.bodies)
+
+    def test_images_that_would_lock_us_out_are_not_sent(self):
+        b = self._board(self.KEY, "11" * 32)
+        for img, word in ((self._image(chip=13), "chip id 13"), (self._image(project=b"other"), "project"),
+                          (self._image(mark=b""), "CSI_REMOTE_CTL"), (self._image(key="x" * 32), "another key"),
+                          (b"\x7fELF" + bytes(50000), "not an ESP-IDF")):
+            rc, text = self._upload(b, img)
+            self.assertEqual(rc, 1)
+            self.assertIn(word, text)
+        self.assertEqual(b.bodies, [])
+
+    def test_wrong_key_and_calibrate(self):
+        self.assertIn("refused", self._run(self._board("y" * 32, "11" * 32), "status")[1])
+        b = self._board(self.KEY, "11" * 32)
+        rc, text = self._run(b, "calibrate", "--at", "02:00")
+        self.assertEqual(rc, 0, text)
+        _, at, until = b.bodies[-1].split()
+        self.assertEqual(time.strftime("%H:%M", time.localtime(int(at))), "02:00")
+        self.assertTrue(0 < int(at) - time.time() <= 86400)
+        self.assertEqual(int(until) - int(at), 4 * 3600)
+        self.assertIn("next calibration", self._run(b, "status")[1])
+        self.assertEqual(self._run(b, "calibrate", "--cancel")[0], 0)
+        self.assertEqual(b.bodies[-1], "cal 0 0")
+        self.assertEqual(self._run(b, "calibrate", "--at", "25:00")[0], 1)
+        b.st.update(cal_result="missed", cal_last=1796000000)
+        self.assertIn("WAS MISSED", self._run(b, "status")[1])
 
 
 class TestFlogFetch(TmpDirCase):

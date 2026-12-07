@@ -2377,6 +2377,7 @@ home. Step 11 can keep the night itself (DECISIONS D-179, D-180):
 | `CSI_FLASH_LOG_MAX_SECTORS` | 0 | use only N sectors, to test the ring wrapping |
 | `CSI_FLASH_LOG_SNTP_SERVER` | `time.google.com` | wall-clock time for the log; empty = none |
 | `CSI_FLASH_LOG_DL_KEY` | empty | a key of 16 or more random characters opens a read-only download of the log over Wi-Fi (tcp/5012, `CSI_FLASH_LOG_DL_PORT`), so the board can stay in its place; empty = closed. Set it in menuconfig, never in `sdkconfig.defaults` |
+| `CSI_REMOTE_CTL` | n | the same port also takes firmware updates, a calibration at a clock time and a restart (DECISIONS D-183). Needs the key, `partitions_ota8m.csv` and one USB flash of bootloader and partition table |
 | `CSI_CAL_LEAVE_ROOM_S` | 10 | now up to 43200 s: 18000 = calibrate 5 h after power-up (and after a button press) |
 | `CSI_MOTION_SHADOW` | n | log only: adds `"m_max"` and `"sh"` to the detect line (`null` when off): the presence the detector would report if motion needed N = 1, 2, 3, 5, 8 packets in a row; bit 0 equals `present` |
 
@@ -2392,6 +2393,16 @@ With a download key in the firmware and the same key in
 `~/.config/esp32c5_csi/flog.key` (mode 600), the first line becomes
 `python3 tools/count_lab/flog_fetch.py --board-mac <MAC> csilog.bin`, with no
 cable and no reset. The transfer is not encrypted (DECISIONS D-182).
+
+With `CSI_REMOTE_CTL` the board can stay on its adapter for good. List the
+boards in `~/.config/esp32c5_csi/boards` (one `NAME MAC` per line), then:
+
+```bash
+python3 tools/count_lab/board_ctl.py status                  # what each board is doing
+python3 tools/count_lab/board_ctl.py logs                    # download, export, night report
+python3 tools/count_lab/board_ctl.py calibrate --at 02:00    # once, in an EMPTY room
+python3 tools/count_lab/board_ctl.py upload FIRMWARE.bin     # goes back by itself if it fails
+```
 
 `--empty-window` labels a window **you assume** was empty; the result is a
 share of "present" lines in that window, not an accuracy.

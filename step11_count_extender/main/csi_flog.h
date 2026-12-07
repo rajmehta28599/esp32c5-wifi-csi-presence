@@ -36,6 +36,9 @@
  * A type 1 record exports without "m_max"/"sh" (as image 5e8171c9 printed
  * it); a build after 2026-12-01 with CSI_MOTION_SHADOW off prints them as
  * null, which the export does not add.
+ * With CONFIG_CSI_REMOTE_CTL (D-183) three more STATE names, remaining -1:
+ * "fw-update", "fw-rollback" and "restart" before the restart they cause,
+ * and "fw-confirmed".
  * A sector whose magic, version or CRC does not check is ignored by the
  * exporter (a write cut by a power loss loses at most one sector, ~50 s).
  *
@@ -95,6 +98,16 @@ bool flog_sector_seq(uint32_t index, uint32_t *seq);
 /* Wi-Fi download of the log (csi_flog_dl.c, D-182). Does nothing unless
  * CSI_FLASH_LOG_DL_KEY is set. Call after flog_init(). */
 void flog_dl_init(void);
+
+/* A STATE record called name, then everything so far written to flash now
+ * (the RAM sector holds up to ~50 s). Waits at most 2 s; any task. */
+void flog_event(const char *name);
+
+/* csi_flog_dl.c, shared with csi_ctl.c */
+bool flog_dl_active(void);                        /* a log download is running */
+bool flog_dl_send(int fd, const void *buf, size_t n);
+void flog_dl_hex(const uint8_t *in, size_t n, char *out);   /* out: 2n + 1 */
+bool flog_dl_unhex(const char *in, uint8_t *out, size_t n);  /* exactly 2n lower-case digits */
 
 #else
 

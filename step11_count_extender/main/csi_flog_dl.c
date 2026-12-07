@@ -4,8 +4,9 @@
  *
  * The log is a history of when a room was occupied, so the port is closed
  * unless CONFIG_CSI_FLASH_LOG_DL_KEY has at least FLOG_DL_KEY_MIN characters,
- * and every download needs a fresh proof of that key. It only ever READS the
- * csilog partition: no NVS, no app, no command that changes anything.
+ * and every download needs a fresh proof of that key. GET only ever READS
+ * the csilog partition. With CONFIG_CSI_REMOTE_CTL the same port also takes
+ * "CMD ..." lines, which do change the board (csi_ctl.h, D-183).
  * The sectors themselves are not encrypted: whoever can capture this TCP
  * connection can read them (as with the live stream, csi_stream.h).
  *
@@ -32,24 +33,36 @@
 #include "esp_mac.h"
 #include "esp_partition.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "lwip/sockets.h"
 #include "psa/crypto.h"
+#include "csi_ctl.h"
 #include "csi_flog.h"
 
 static const char *TAG = "flog-dl";
 
 #define FLOG_DL_KEY_MIN   16
+#if CONFIG_CSI_REMOTE_CTL
+#define FLOG_DL_STACK     7168     /* esp_ota and a status line with floats */
+#else
 #define FLOG_DL_STACK     5120
+#endif
 #define FLOG_DL_PRIO      1        /* below the detector (4), stream (3), log writer (2) */
 #define FLOG_DL_SECTOR    4096
 #define FLOG_DL_PACE_MS   20       /* per sector: at most ~200 KB/s      */
 #define FLOG_DL_LINE_US   (10LL * 1000000LL)
 
-static psa_key_id_t s_key;
-static char         s_mac[13];
+static psa_key_id_t  s_key;
+static char          s_mac[13];
+static volatile bool s_active;
 
-static void hex(const uint8_t *in, size_t n, char *out)
+bool flog_dl_active(void)
+{
+    return s_active;
+}
+
+void flog_dl_hex(const uint8_t *in, size_t n, char *out)
 {
     static const char d[] = "0123456789abcdef";
     for (size_t i = 0; i < n; i++) {
@@ -66,7 +79,22 @@ static int unhex1(char c)
     return -1;
 }
 
-static bool send_all(int fd, const void *buf, size_t n)
+bool flog_dl_unhex(const char *in, uint8_t *out, size_t n)
+{
+    if (strlen(in) != 2 * n) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        int hi = unhex1(in[2 * i]), lo = unhex1(in[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = (uint8_t)(hi << 4 | lo);
+    }
+    return true;
+}
+
+bool flog_dl_send(int fd, const void *buf, size_t n)
 {
     const uint8_t *p = buf;
     while (n) {
@@ -117,39 +145,39 @@ static bool parse_get(const char *line, uint32_t *from_seq, uint8_t proof[32])
         v = v * 10 + (uint64_t)(*p++ - '0');
         digits++;
     }
-    if (digits == 0 || v > UINT32_MAX || *p++ != ' ' || strlen(p) != 64) {
+    if (digits == 0 || v > UINT32_MAX || *p++ != ' ' || !flog_dl_unhex(p, proof, 32)) {
         return false;
-    }
-    for (int i = 0; i < 32; i++) {
-        int hi = unhex1(p[2 * i]), lo = unhex1(p[2 * i + 1]);
-        if (hi < 0 || lo < 0) {
-            return false;
-        }
-        proof[i] = (uint8_t)(hi << 4 | lo);
     }
     *from_seq = (uint32_t)v;
     return true;
 }
 
-static void serve(int fd, const char *who)
+/* true = restart the board once the socket is closed (csi_ctl.c) */
+static bool serve(int fd, const char *who)
 {
-    const esp_partition_t *part;
-    uint32_t nsec, start;
+    const esp_partition_t *part = NULL;
+    uint32_t nsec = 0, start = 0;
     if (!flog_ring(&part, &nsec, &start)) {
-        return;
+        nsec = 0;                         /* no log: GET sends 0 sectors */
     }
     uint8_t nonce[16];
-    char    nonce_hex[33], line[160];
+    char    nonce_hex[33], line[256];
     esp_fill_random(nonce, sizeof(nonce));
-    hex(nonce, sizeof(nonce), nonce_hex);
+    flog_dl_hex(nonce, sizeof(nonce), nonce_hex);
     int n = snprintf(line, sizeof(line), "CL11DL 1 %s %s %" PRIu32 "\n", nonce_hex, s_mac, nsec);
-    if (!send_all(fd, line, (size_t)n)) {
-        return;
+    if (!flog_dl_send(fd, line, (size_t)n)) {
+        return false;
     }
 
     uint32_t from = 0;
     uint8_t  proof[32];
-    bool ok = read_line(fd, line, sizeof(line)) && parse_get(line, &from, proof);
+    bool ok = read_line(fd, line, sizeof(line));
+#if CONFIG_CSI_REMOTE_CTL
+    if (ok && strncmp(line, "CMD ", 4) == 0) {
+        return ctl_command(fd, line, nonce_hex, s_mac, s_key, who);
+    }
+#endif
+    ok = ok && parse_get(line, &from, proof);
     if (ok) {
         char msg[80];
         int  m = snprintf(msg, sizeof(msg), "CL11DL1|%s|%s|%" PRIu32, nonce_hex, s_mac, from);
@@ -159,12 +187,13 @@ static void serve(int fd, const char *who)
     if (!ok) {
         ESP_LOGW(TAG, "download refused: %s gave no valid proof of the key", who);
         vTaskDelay(pdMS_TO_TICKS(1000));
-        send_all(fd, "DENIED\n", 7);
-        return;
+        flog_dl_send(fd, "DENIED\n", 7);
+        return false;
     }
 
     uint8_t *sec  = malloc(FLOG_DL_SECTOR);
-    uint8_t *pick = calloc((nsec + 7) / 8, 1);
+    uint8_t *pick = calloc((nsec + 7) / 8 + 1, 1);
+    s_active = true;
     if (!sec || !pick) {
         ESP_LOGE(TAG, "download: out of memory");
         goto out;
@@ -179,7 +208,7 @@ static void serve(int fd, const char *who)
     }
     n = snprintf(line, sizeof(line), "OK %" PRIu32 "\n", count);
     int64_t t0 = esp_timer_get_time();
-    bool up = send_all(fd, line, (size_t)n);
+    bool up = flog_dl_send(fd, line, (size_t)n);
     for (uint32_t k = 0; up && k < nsec; k++) {
         uint32_t i = (start + k) % nsec;
         if (!(pick[i / 8] & (1u << (i % 8)))) {
@@ -188,7 +217,7 @@ static void serve(int fd, const char *who)
         if (esp_partition_read(part, (size_t)i * FLOG_DL_SECTOR, sec, FLOG_DL_SECTOR) != ESP_OK) {
             memset(sec, 0, FLOG_DL_SECTOR);   /* keeps the count; fails its CRC */
         }
-        up = send_all(fd, sec, FLOG_DL_SECTOR);
+        up = flog_dl_send(fd, sec, FLOG_DL_SECTOR);
         sent += up;
         vTaskDelay(pdMS_TO_TICKS(FLOG_DL_PACE_MS));
     }
@@ -196,8 +225,10 @@ static void serve(int fd, const char *who)
              who, sent, count, (double)(esp_timer_get_time() - t0) / 1e6,
              up ? "" : " (connection lost)", (unsigned)uxTaskGetStackHighWaterMark(NULL));
 out:
+    s_active = false;
     free(sec);
     free(pick);
+    return false;
 }
 
 static void dl_task(void *arg)
@@ -231,9 +262,13 @@ static void dl_task(void *arg)
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tx, sizeof(tx));
             char who[16];
             inet_ntoa_r(c.sin_addr, who, sizeof(who));
-            serve(fd, who);
+            bool restart = serve(fd, who);
             shutdown(fd, SHUT_WR);
             close(fd);
+            if (restart) {
+                vTaskDelay(pdMS_TO_TICKS(1000));      /* let the answer leave */
+                esp_restart();
+            }
         }
         close(ls);
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -253,18 +288,24 @@ void flog_dl_init(void)
                  FLOG_DL_KEY_MIN);
         return;
     }
+#if !CONFIG_CSI_REMOTE_CTL
     const esp_partition_t *part;
     uint32_t nsec, start;
     if (!flog_ring(&part, &nsec, &start)) {
         ESP_LOGW(TAG, "log download over Wi-Fi: off (no flash log)");
         return;
     }
+#endif
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    hex(mac, sizeof(mac), s_mac);
+    flog_dl_hex(mac, sizeof(mac), s_mac);
 
     psa_key_attributes_t at = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_usage_flags(&at, PSA_KEY_USAGE_VERIFY_MESSAGE);
+    psa_set_key_usage_flags(&at, PSA_KEY_USAGE_VERIFY_MESSAGE
+#if CONFIG_CSI_REMOTE_CTL
+                                 | PSA_KEY_USAGE_SIGN_MESSAGE     /* derives the stream key */
+#endif
+                            );
     psa_set_key_algorithm(&at, PSA_ALG_HMAC(PSA_ALG_SHA_256));
     psa_set_key_type(&at, PSA_KEY_TYPE_HMAC);
     psa_status_t st = psa_crypto_init();
@@ -279,5 +320,11 @@ void flog_dl_init(void)
         ESP_LOGE(TAG, "log download over Wi-Fi: OFF, task create failed");
         return;
     }
-    ESP_LOGI(TAG, "log download over Wi-Fi: ON, tcp/%d, key required", CONFIG_CSI_FLASH_LOG_DL_PORT);
+    ESP_LOGI(TAG, "log download%s over Wi-Fi: ON, tcp/%d, key required",
+#if CONFIG_CSI_REMOTE_CTL
+             " and control",
+#else
+             "",
+#endif
+             CONFIG_CSI_FLASH_LOG_DL_PORT);
 }

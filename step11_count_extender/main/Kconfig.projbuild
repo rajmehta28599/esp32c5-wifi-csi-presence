@@ -400,6 +400,22 @@ menu "ESP32-C5 CSI Human Detector (Step 11: count lab + extender)"
             help
                 Only used with CSI_FLASH_LOG and a CSI_FLASH_LOG_DL_KEY.
 
+        config CSI_REMOTE_CTL
+            bool "Control the board over Wi-Fi (firmware, calibration, restart)"
+            default n
+            depends on CSI_FLASH_LOG
+            select BOOTLOADER_APP_ROLLBACK_ENABLE
+            help
+                The log download port then also takes commands
+                (tools/count_lab/board_ctl.py): status, a firmware update, a
+                calibration at a clock time, a restart. Anyone who has the
+                CSI_FLASH_LOG_DL_KEY can change the board, so it must be a
+                random one; the build stops without it. Needs a partition
+                table with two app slots, partitions_ota8m.csv, and that
+                table and the bootloader written once over USB. New firmware
+                that is not confirmed over the same port within 10 minutes
+                is undone. Protocol: main/csi_ctl.h; DECISIONS D-183.
+
     endmenu
 
 endmenu

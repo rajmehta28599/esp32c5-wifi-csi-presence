@@ -9,7 +9,12 @@ endif()
 if(CONFIG_CSI_FLASH_LOG)
     list(APPEND srcs "csi_flog.c" "csi_flog_dl.c")
 endif()
+# csi_ctl.c (control and firmware update over Wi-Fi) only with CONFIG_CSI_REMOTE_CTL.
+if(CONFIG_CSI_REMOTE_CTL)
+    list(APPEND srcs "csi_ctl.c")
+endif()
 idf_component_register(SRCS ${srcs}
                        INCLUDE_DIRS "."
                        REQUIRES esp_wifi esp_netif nvs_flash lwip esp_event esp_timer esp_driver_gpio
-                                esp_app_format esp_partition mbedtls)
+                                esp_app_format esp_partition mbedtls app_update
+                                bootloader_support)

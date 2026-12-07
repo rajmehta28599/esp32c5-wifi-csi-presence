@@ -97,6 +97,7 @@
 #include "csi_baseline.h"
 #include "csi_stream.h"
 #include "csi_flog.h"
+#include "csi_ctl.h"
 
 static const char *TAG = "csi-human";
 
@@ -742,8 +743,14 @@ static void pipeline_task(void *arg)
          * actually detecting. Otherwise a hold that crosses 2 s during a
          * calibration phase would latch 'fired' and be silently swallowed,
          * and no later press would produce another event until release. */
-        if (phase == PH_DETECT && button_held_2s()) {
-            ESP_LOGW(TAG, "button held - recalibrating. LEAVE THE ROOM.");
+        bool by_button = phase == PH_DETECT && button_held_2s();
+        /* ---- or at the clock time set over Wi-Fi (csi_ctl.h, D-183) ----
+         * No countdown: the time itself was chosen for an empty room. */
+        bool by_clock = !by_button && (phase == PH_DETECT || phase == PH_LEAVE) && !no_csi &&
+                        ctl_cal_due();
+        if (by_button || by_clock) {
+            ESP_LOGW(TAG, "%s - recalibrating. LEAVE THE ROOM.",
+                     by_button ? "button held" : "scheduled calibration");
             present      = false;
             motion_flag  = false;
             static_since = 0;
@@ -756,7 +763,7 @@ static void pipeline_task(void *arg)
              * deviation against a pre-recalibration baseline. */
             ema_init  = false;
             live_init = false;
-            phase = PH_LEAVE;
+            phase = by_clock ? PH_WARMUP : PH_LEAVE;
             phase_start = esp_timer_get_time();
             phase_packets = 0;
         }
@@ -928,7 +935,8 @@ static void pipeline_task(void *arg)
 
         /* ================= PH_LEAVE ================= */
         case PH_LEAVE:
-            if (elapsed >= CONFIG_CSI_CAL_LEAVE_ROOM_S) {
+            /* A scheduled calibration replaces the countdown (by_clock above). */
+            if (elapsed >= CONFIG_CSI_CAL_LEAVE_ROOM_S && ctl_cal_wait_s() < 0) {
                 phase = PH_WARMUP;
                 phase_start = esp_timer_get_time();
                 phase_packets = 0;
@@ -1066,6 +1074,7 @@ static void pipeline_task(void *arg)
             if (s_base.m_std <= 0.0f) {
                 ESP_LOGE(TAG, "m_std is zero - calibration did not see enough packets.");
             }
+            ctl_cal_done(err == ESP_OK && s_base.m_std > 0.0f && s_base.n_selected >= 8);
 
             live_init = false;
             phase = PH_DETECT;
@@ -1246,12 +1255,28 @@ periodic:
 
         if (esp_timer_get_time() >= next_log) {
             next_log = esp_timer_get_time() + 1000000;
+#if CONFIG_CSI_REMOTE_CTL
+            bool det = phase == PH_DETECT && !no_csi && live_init;
+            ctl_set_state(&(ctl_state_t){
+                .phase = no_csi ? "no_csi" : phase_name(phase),
+                .busy = phase == PH_WARMUP || phase == PH_A || phase == PH_SELECT ||
+                        phase == PH_B || phase == PH_SAVE,
+                .csi = accepted > 0 && esp_timer_get_time() - last_accepted < 2000000,
+                .present = present,
+                .remaining_s = phase == PH_LEAVE ? (ctl_cal_wait_s() >= 0 ? ctl_cal_wait_s()
+                    : CONFIG_CSI_CAL_LEAVE_ROOM_S - (int)((esp_timer_get_time() - phase_start) / 1000000)) : -1,
+                .motion_sd = det && s_base.m_std > 0 ? (live_m - s_base.m_mean) / s_base.m_std : 0.0f,
+                .dev_sd = det && s_base.d_std > 0 ? (live_d - s_base.d_mean) / s_base.d_std : 0.0f,
+                .rate_hz = rate_hz, .rssi = accepted ? r.rssi : 0, .nsub = s_base.n_selected,
+            });
+#endif
             if (phase != PH_DETECT) {
                 float el = (esp_timer_get_time() - phase_start) / 1e6f;
                 int remain = 0;
                 switch (phase) {
                     case PH_LOCK:   remain = 0; break;
-                    case PH_LEAVE:  remain = CONFIG_CSI_CAL_LEAVE_ROOM_S - (int)el; break;
+                    case PH_LEAVE:  remain = ctl_cal_wait_s() >= 0 ? ctl_cal_wait_s()
+                                           : CONFIG_CSI_CAL_LEAVE_ROOM_S - (int)el; break;
                     case PH_WARMUP: remain = CONFIG_CSI_CAL_WARMUP_S     - (int)el; break;
                     case PH_A:      remain = CONFIG_CSI_CAL_PHASE_A_S    - (int)el; break;
                     case PH_B:      remain = CONFIG_CSI_CAL_PHASE_B_S    - (int)el; break;
@@ -1886,6 +1911,7 @@ void app_main(void)
 #else
     flog_init("");
 #endif
+    ctl_init();
     flog_dl_init();
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_events,
