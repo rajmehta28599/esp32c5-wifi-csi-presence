@@ -13,11 +13,18 @@
  * Bodies:
  *   status                        one JSON object; keys append-only (since
  *                                 D-184: base_m_mean, base_m_std, base_d_mean,
- *                                 base_d_std, base_nsel, ra_L, ra_S, ra_t)
+ *                                 base_d_std, base_nsel, ra_L, ra_S, ra_t;
+ *                                 since D-195: cal_every)
  *   confirm                       keep the firmware that is running
  *   reboot                        (unconfirmed firmware then rolls back)
  *   cal <at> <until>              Unix times: calibrate once, from <at> on,
  *                                 never after <until>; "cal 0 0" cancels
+ *   cal <at> <until> <every>      the same, then again every <every> seconds
+ *                                 (86400 = nightly, D-195): the board books
+ *                                 its next window itself after a good
+ *                                 calibration and after a missed window
+ *                                 (cal_sched.h). "cal 0 0" ends it. Firmware
+ *                                 before D-195 answers "ERR usage: ...".
  *   fw <size> <SHA-256, 64 hex>   board: READY\n, then <size> bytes,
  *                                 encrypted, then OK / ERR; then it restarts
  *

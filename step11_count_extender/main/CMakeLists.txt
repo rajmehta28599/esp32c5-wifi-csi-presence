@@ -11,9 +11,10 @@ endif()
 if(CONFIG_CSI_FLASH_LOG)
     list(APPEND srcs "csi_flog.c" "csi_flog_dl.c")
 endif()
-# csi_ctl.c (control and firmware update over Wi-Fi) only with CONFIG_CSI_REMOTE_CTL.
+# csi_ctl.c (control and firmware update over Wi-Fi) only with CONFIG_CSI_REMOTE_CTL;
+# cal_sched.c is its slot arithmetic (D-195, no ESP-IDF code, host-tested).
 if(CONFIG_CSI_REMOTE_CTL)
-    list(APPEND srcs "csi_ctl.c")
+    list(APPEND srcs "csi_ctl.c" "cal_sched.c")
 endif()
 # rgb_led.c (WS2812 state LED, D-186) only with CONFIG_CSI_RGB_LED_GPIO >= 0;
 # rgb_led.h supplies inline no-op stubs otherwise.

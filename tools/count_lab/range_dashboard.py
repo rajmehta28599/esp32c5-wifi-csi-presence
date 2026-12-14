@@ -346,6 +346,35 @@ class Dashboard:
                   "names": [b["name"] for b in self.boards]})
         return c
 
+    def field(self, t=None, thrs=None, with_static=True, now=None):
+        """The signal field (D-193, central_map.field_static/field_live) for
+        second t (default now): static part only when asked (it changes only
+        with the geometry), live part from the same smoothed activations as
+        the cloud."""
+        now = time.time() if now is None else now
+        t = now if t is None else t
+        if not thrs:
+            thrs = [v or 5.0 for v in self.learned_thresholds()]
+        lam = 299.792458 / (self.live_freq() or self.freq_mhz)
+        with self.lock:
+            geom = self._geom_locked()
+            us = central_map.smoothed(self.mhist, t, thrs)
+            motions = self.mhist.at(t)
+            sts = central_map.states(self.mhist, t, us, thrs)
+        key = central_map.field_key(geom, lam)
+        st = getattr(self, "_field_cache", None)
+        if st is None or st["key"] != key:
+            st = central_map.field_static(geom, lam)
+            self._field_cache = st
+        live = central_map.field_live(st, us)
+        live.update({"t": int(t), "live": abs(now - t) < 3, "key": key, "thrs": thrs, "states": sts,
+                     "us": [None if u is None else round(u, 3) for u in us], "motions": motions,
+                     "from": geom.get("from"), "from_room": bool(geom.get("from_room")),
+                     "names": [b["name"] for b in self.boards]})
+        if with_static:
+            live["static"] = st
+        return live
+
     def timeline(self, hours=24.0, step=60, now=None):
         now = time.time() if now is None else now
         with self.lock:
@@ -576,7 +605,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200, self.dash.fetch(b["url"] + "/api/amp3d?since=%.3f" % (since if since == since else 0.0)))
             except Exception as e:
                 self._send(502, {"error": str(e)[:200]})
-        elif p in ("/api/cloud", "/api/timeline"):
+        elif p in ("/api/cloud", "/api/timeline", "/api/field"):
             q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
 
             def num(k, d, lo, hi):
@@ -597,6 +626,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except ValueError:
                     thrs.append(5.0)
             t = num("t", None, 0, 1e11) if q.get("t") else None
+            if p == "/api/field":
+                self._send(200, self.dash.field(t, thrs or None, q.get("static", ["0"])[0] == "1"))
+                return
             self._send(200, self.dash.cloud(t, thrs or None, num("w", 1.0, 0.1, 5.0)))
         elif p == "/api/placement":
             self._send(200, self.dash.placement())

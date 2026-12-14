@@ -21,6 +21,7 @@
 #include "csi_ctl.h"
 #include "rgb_led.h"
 #include "csi_flog.h"
+#include "cal_sched.h"
 
 static const char *TAG = "ctl";
 
@@ -32,13 +33,12 @@ _Static_assert(sizeof(CONFIG_CSI_FLASH_LOG_DL_KEY) > 16,
 #define CTL_CHUNK        4096
 #define CTL_IDLE_US      (15LL * 1000000LL)     /* no byte for this long  */
 #define CTL_FW_MAX_US    (300LL * 1000000LL)
-#define CTL_CAL_AHEAD_S  (8 * 86400)
-#define CTL_CAL_SPAN_S   86400
 
 enum { CAL_NONE = 0, CAL_OK, CAL_FAILED, CAL_MISSED };
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static int64_t      s_cal_at, s_cal_until;      /* 0 = none scheduled     */
+static int64_t      s_cal_every;                /* 0 = once (D-195)       */
 static int64_t      s_cal_last;                 /* when, 0 = not recorded */
 static uint8_t      s_cal_res;
 static ctl_state_t  s_state = { .phase = "boot", .remaining_s = -1 };
@@ -53,10 +53,10 @@ static bool clock_set(void)
 /* ---- the schedule, in NVS so that a power cut does not lose it ---- */
 static esp_err_t cal_store(void)
 {
-    int64_t at, until, last;
+    int64_t at, until, every, last;
     uint8_t res;
     portENTER_CRITICAL(&s_lock);
-    at = s_cal_at; until = s_cal_until; last = s_cal_last; res = s_cal_res;
+    at = s_cal_at; until = s_cal_until; every = s_cal_every; last = s_cal_last; res = s_cal_res;
     portEXIT_CRITICAL(&s_lock);
     nvs_handle_t h;
     esp_err_t e = nvs_open(CTL_NVS, NVS_READWRITE, &h);
@@ -65,6 +65,7 @@ static esp_err_t cal_store(void)
     }
     e = nvs_set_i64(h, "at", at);
     if (e == ESP_OK) e = nvs_set_i64(h, "until", until);
+    if (e == ESP_OK) e = nvs_set_i64(h, "every", every);
     if (e == ESP_OK) e = nvs_set_i64(h, "last", last);
     if (e == ESP_OK) e = nvs_set_u8(h, "res", res);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -106,11 +107,16 @@ bool ctl_cal_due(void)
         return false;
     }
     if (now >= until) {
+        /* One-off: cleared. Repeating (D-195): on to the next window that
+         * has not ended, so a night without power does not end the series. */
         portENTER_CRITICAL(&s_lock);
-        s_cal_at = s_cal_until = 0;
+        cal_slot_t sl = { s_cal_at, s_cal_until, s_cal_every };
+        bool again = cal_slot_advance(&sl, now);
+        s_cal_at = sl.at; s_cal_until = sl.until; s_cal_every = sl.every;
         s_cal_res = CAL_MISSED;
         portEXIT_CRITICAL(&s_lock);
-        ESP_LOGW(TAG, "the scheduled calibration was missed (no power, clock or CSI in its window)");
+        ESP_LOGW(TAG, "the scheduled calibration was missed (no power, clock or CSI in its window)%s",
+                 again ? "; the next window is booked" : "");
         cal_store();
         return false;
     }
@@ -124,9 +130,13 @@ void ctl_cal_done(bool ok)
     s_cal_last = clock_set() ? (int64_t)time(NULL) : 0;
     s_cal_res = ok ? CAL_OK : CAL_FAILED;
     /* A failed one stays scheduled and is repeated until its end time. Any
-     * good one before <at> (the button) leaves the schedule alone. */
+     * good one before <at> (the button) leaves the schedule alone. A good
+     * one in the window clears a one-off slot and moves a repeating one to
+     * its next window (D-195). */
     if (ok && s_cal_at && s_cal_last >= s_cal_at) {
-        s_cal_at = s_cal_until = 0;
+        cal_slot_t sl = { s_cal_at, s_cal_until, s_cal_every };
+        cal_slot_advance(&sl, s_cal_last);
+        s_cal_at = sl.at; s_cal_until = sl.until; s_cal_every = sl.every;
     }
     portEXIT_CRITICAL(&s_lock);
     esp_err_t e = cal_store();
@@ -164,6 +174,7 @@ void ctl_init(void)
     if (nvs_open(CTL_NVS, NVS_READONLY, &h) == ESP_OK) {
         nvs_get_i64(h, "at", &s_cal_at);
         nvs_get_i64(h, "until", &s_cal_until);
+        nvs_get_i64(h, "every", &s_cal_every);      /* absent before D-195: 0 */
         nvs_get_i64(h, "last", &s_cal_last);
         nvs_get_u8(h, "res", &s_cal_res);
         nvs_close(h);
@@ -173,7 +184,7 @@ void ctl_init(void)
     esp_ota_get_state_partition(run, &st);          /* error: a USB flash */
     ESP_LOGI(TAG, "remote control ON, running from %s, %s; calibration scheduled: %s", run->label,
              st == ESP_OTA_IMG_PENDING_VERIFY ? "NOT confirmed yet" : "confirmed",
-             s_cal_at ? "yes" : "no");
+             !s_cal_at ? "no" : s_cal_every ? "yes, repeating" : "yes");
     if (st == ESP_OTA_IMG_PENDING_VERIFY) {
         s_unconfirmed = true;
         s_confirm_by = esp_timer_get_time() + CTL_CONFIRM_S * 1000000LL;
@@ -198,10 +209,10 @@ static void cmd_status(int fd)
 {
     static const char *const RES[] = { "none", "ok", "failed", "missed" };
     ctl_state_t st;
-    int64_t at, until, last;
+    int64_t at, until, every, last;
     uint8_t res;
     portENTER_CRITICAL(&s_lock);
-    st = s_state; at = s_cal_at; until = s_cal_until; last = s_cal_last; res = s_cal_res;
+    st = s_state; at = s_cal_at; until = s_cal_until; every = s_cal_every; last = s_cal_last; res = s_cal_res;
     portEXIT_CRITICAL(&s_lock);
     const esp_app_desc_t *d = esp_app_get_description();
     const esp_partition_t *run = esp_ota_get_running_partition();
@@ -229,6 +240,9 @@ static void cmd_status(int fd)
     } else {
         tail[0] = 0;
     }
+    /* D-195 key after the D-184 ones: the slot's period, 0 = once */
+    size_t u = strlen(tail);
+    snprintf(tail + u, sizeof(tail) - u, ",\"cal_every\":%" PRId64, every);
     /* 1024 until 2026-12-07; the client reads at most 2048 per line */
     char *b = malloc(1536);
     if (!b) {
@@ -276,36 +290,42 @@ static void cmd_confirm(int fd)
 
 static void cmd_cal(int fd, const char *p)
 {
-    char *e1, *e2;
-    int64_t at = strtoll(p, &e1, 10), until = strtoll(e1, &e2, 10);
-    if (e1 == p || e2 == e1 || *e2) {
-        reply(fd, "ERR", "usage: cal <at> <until>");
+    char *e1, *e2, *e3;
+    int64_t at = strtoll(p, &e1, 10), until = strtoll(e1, &e2, 10), every = 0;
+    if (e1 == p || e2 == e1 || (*e2 && *e2 != ' ')) {
+        reply(fd, "ERR", "usage: cal <at> <until> [<every>]");
         return;
     }
-    if (at != 0 || until != 0) {
-        if (!clock_set()) {
-            reply(fd, "ERR", "the board has no clock yet (SNTP)");
+    if (*e2) {                                      /* D-195: a period */
+        every = strtoll(e2, &e3, 10);
+        if (e3 == e2 || *e3) {
+            reply(fd, "ERR", "usage: cal <at> <until> [<every>]");
             return;
         }
-        int64_t now = time(NULL);
-        if (at < now - 300 || at > now + CTL_CAL_AHEAD_S || until < at + 60 ||
-            until > at + CTL_CAL_SPAN_S || until <= now) {
-            reply(fd, "ERR", "times out of range");
-            return;
-        }
+    }
+    if ((at != 0 || until != 0) && !clock_set()) {
+        reply(fd, "ERR", "the board has no clock yet (SNTP)");
+        return;
+    }
+    const char *why = cal_slot_check(at, until, every, clock_set() ? (int64_t)time(NULL) : 0);
+    if (why) {
+        reply(fd, "ERR", why);
+        return;
     }
     portENTER_CRITICAL(&s_lock);
     s_cal_at = at;
     s_cal_until = until;
+    s_cal_every = every;
     portEXIT_CRITICAL(&s_lock);
     esp_err_t e = cal_store();
     if (e != ESP_OK) {
         reply(fd, "ERR", esp_err_to_name(e));
         return;
     }
-    char b[80];
-    snprintf(b, sizeof(b), "{\"cal_at\":%" PRId64 ",\"cal_until\":%" PRId64 "}", at, until);
-    ESP_LOGW(TAG, "calibration %s", at ? "scheduled" : "schedule cleared");
+    char b[88];
+    snprintf(b, sizeof(b), "{\"cal_at\":%" PRId64 ",\"cal_until\":%" PRId64 ",\"cal_every\":%" PRId64 "}",
+             at, until, every);
+    ESP_LOGW(TAG, "calibration %s", !at ? "schedule cleared" : every ? "scheduled, repeating" : "scheduled");
     reply(fd, "OK", b);
 }
 

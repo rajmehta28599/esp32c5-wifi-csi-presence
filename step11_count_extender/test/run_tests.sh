@@ -8,7 +8,8 @@
 #                                      # (default ${TMPDIR:-/tmp}/esp32c5_step11_host_tests)
 #
 #  What is tested: main/reanchor.c (D-184), which includes no ESP-IDF
-#  header, on SYNTHETIC lines. main.c is not compiled here (it needs
+#  header, on SYNTHETIC lines; main/cal_sched.c (D-195), the calibration
+#  slot's arithmetic. main.c is not compiled here (it needs
 #  ESP-IDF). Nothing here shows anything about a real room.
 #
 #  -std=c11 -Wall -Wextra -Werror, as Step 10's runner. Binaries go OUTSIDE
@@ -36,7 +37,7 @@ esac
 mkdir -p "$out" || exit 1
 
 failed=()
-for name in reanchor; do
+for name in reanchor cal_sched; do
     exe="$out/test_$name"
     echo "[build] test_$name"
     # -ffp-contract=off: no fused multiply-add, so the host computes the

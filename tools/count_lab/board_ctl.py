@@ -9,6 +9,7 @@ csi_ctl.h, DECISIONS D-183):
     python3 tools/count_lab/board_ctl.py logs                    # download, export, report
     python3 tools/count_lab/board_ctl.py calibrate --at 02:00    # both boards, tonight
     python3 tools/count_lab/board_ctl.py calibrate --cancel
+    python3 tools/count_lab/board_ctl.py calibrate --board b1 --at 04:00 --until 06:00 --nightly
     python3 tools/count_lab/board_ctl.py upload FIRMWARE.bin
     python3 tools/count_lab/board_ctl.py reboot --board b1
 
@@ -26,6 +27,10 @@ calibrate: the board keeps detecting and calibrates once, at the given clock
 time, in the room as it is then: the room must be EMPTY. The time survives a
 power cut. If the board has no power at that moment it calibrates when it is
 back, but never after --until (default: 4 h later); then it says "missed".
+With --nightly (firmware with D-195; one board at a time, --board) the board
+repeats it every day at the same time by itself, also while no laptop can
+reach it: after each good calibration and after a missed night it books the
+next window. --cancel ends it.
 
 Python 3 stdlib.
 """
@@ -227,9 +232,16 @@ def describe(st, now=None):
         out.append(f"THE SCHEDULED CALIBRATION WAS MISSED (no power, clock or CSI in its window); last one {last}")
     else:
         out.append(f"last calibration {last}" + (f" ({res})" if res != "none" else ""))
+    every = st.get("cal_every") or 0            # D-195; older firmware: absent
     out.append(f"next calibration {clock(st['cal_at'])} (not after {clock(st['cal_until'])})"
+               + (f", then {repeat_text(every)} (set on the board)" if every else "")
                if st["cal_at"] else "no calibration scheduled")
     return out
+
+
+def repeat_text(every):
+    return "every night" if every == 86400 else f"every {every / 3600:g} h"
+
 
 
 def baseline_line(st):
@@ -292,16 +304,28 @@ def do_calibrate(a, key, boards):
         at = next_time(a.at, now) if a.at else int(now) + a.in_s
         until = next_time(a.until, at) if a.until else at + 4 * 3600
         body = f"cal {at} {until}"
+        if a.nightly:
+            # one board at a time: a nightly calibration on the wrong board
+            # (e.g. one testing the D-184 re-anchor) cannot be undone
+            if not a.board:
+                raise CtlError("--nightly needs --board (one board at a time)")
+            if until - at >= 86400:
+                raise CtlError("--nightly needs a window shorter than a day")
+            body += " 86400"
     rc = 0
     for name, host, mac in boards:
         try:
             r = command(locate(host, mac), a.port, key, body, mac)
         except FetchError as e:
+            if a.nightly and "usage: cal <at> <until>" in str(e) and "<every>" not in str(e):
+                e = "its firmware has no nightly calibration (before D-195); nothing was changed"
             print(f"{name}: {e}")
             rc = 1
             continue
-        print(f"{name}: " + (f"calibrates {clock(r['cal_at'])}, not after {clock(r['cal_until'])}. "
-                             "The room must be empty then." if r["cal_at"] else "no calibration scheduled"))
+        every = r.get("cal_every") or 0
+        print(f"{name}: " + (f"calibrates {clock(r['cal_at'])}, not after {clock(r['cal_until'])}"
+                             + (f", then {repeat_text(every)}" if every else "")
+                             + ". The room must be empty then." if r["cal_at"] else "no calibration scheduled"))
     return rc
 
 
@@ -473,7 +497,9 @@ def main(argv=None):
     p.add_argument("--at", help="HH:MM, the next time the clock shows it")
     p.add_argument("--in", dest="in_s", type=int, help="seconds from now")
     p.add_argument("--until", help="HH:MM, never start after this (default: 4 h later)")
-    p.add_argument("--cancel", action="store_true")
+    p.add_argument("--cancel", action="store_true", help="also ends --nightly")
+    p.add_argument("--nightly", action="store_true",
+                   help="repeat every day at that time, kept by the board itself (D-195 firmware; needs --board)")
     p.set_defaults(fn=do_calibrate)
     p = sub.add_parser("upload", parents=[common], help="new firmware, one board after the other")
     p.add_argument("image", help="step11_count_extender.bin")

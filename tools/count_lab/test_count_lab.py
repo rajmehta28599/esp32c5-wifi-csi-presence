@@ -2008,8 +2008,16 @@ class FakeCtlBoard:
             self.st["unconfirmed"] = 0
             c.sendall(b'OK {"unconfirmed":0}\n')
         elif w[0] == "cal":
+            if len(w) > 3 and not getattr(self, "has_nightly", False):     # before D-195
+                c.sendall(b"ERR usage: cal <at> <until>\n")
+                return
+            every = int(w[3]) if len(w) > 3 else 0
             self.st.update(cal_at=int(w[1]), cal_until=int(w[2]))
-            c.sendall(b'OK {"cal_at":%d,"cal_until":%d}\n' % (int(w[1]), int(w[2])))
+            if getattr(self, "has_nightly", False):
+                self.st["cal_every"] = every
+                c.sendall(b'OK {"cal_at":%d,"cal_until":%d,"cal_every":%d}\n' % (int(w[1]), int(w[2]), every))
+            else:
+                c.sendall(b'OK {"cal_at":%d,"cal_until":%d}\n' % (int(w[1]), int(w[2])))
         elif w[0] == "led":
             if getattr(self, "has_led", False):
                 c.sendall(b"OK {}\n")
@@ -2134,6 +2142,38 @@ class TestBoardCtl(TmpDirCase):
         self.assertEqual(self._run(b, "calibrate", "--at", "25:00")[0], 1)
         b.st.update(cal_result="missed", cal_last=1796000000)
         self.assertIn("WAS MISSED", self._run(b, "status")[1])
+
+    def test_nightly_calibration(self):
+        # D-195: "cal <at> <until> 86400"; one board at a time; old firmware refuses
+        b = self._board(self.KEY, "11" * 32)
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            rc = board_ctl.main(["calibrate", "--at", "04:00", "--nightly", "--port", str(b.port),
+                                 "--key-file", self.keyfile])
+        self.assertEqual(rc, 1)
+        self.assertIn("needs --board", o.getvalue() + e.getvalue())
+        self.assertEqual(b.bodies, [])                       # nothing sent
+        self.assertEqual(self._run(b, "calibrate", "--at", "04:00", "--until", "04:00", "--nightly")[0], 1)
+        self.assertEqual(b.bodies, [])                       # a whole day: refused here
+        rc, text = self._run(b, "calibrate", "--at", "04:00", "--until", "06:00", "--nightly")
+        self.assertEqual(rc, 1)
+        self.assertIn("no nightly calibration (before D-195); nothing was changed", text)
+        self.assertNotIn("cal_every", b.st)
+        b.has_nightly = True
+        rc, text = self._run(b, "calibrate", "--at", "04:00", "--until", "06:00", "--nightly")
+        self.assertEqual(rc, 0, text)
+        _, at, until, every = b.bodies[-1].split()
+        self.assertEqual((time.strftime("%H:%M", time.localtime(int(at))), int(until) - int(at), every),
+                         ("04:00", 7200, "86400"))
+        self.assertIn(", then every night. The room must be empty then.", text)
+        self.assertIn(", then every night (set on the board)", self._run(b, "status")[1])
+        # a one-off booking on new firmware sends two fields and shows no repeat
+        rc, text = self._run(b, "calibrate", "--at", "04:00", "--until", "06:00")
+        self.assertEqual((rc, len(b.bodies[-1].split())), (0, 3))
+        self.assertNotIn("every night", self._run(b, "status")[1])
+        self.assertEqual(self._run(b, "calibrate", "--cancel")[0], 0)
+        self.assertEqual(b.bodies[-1], "cal 0 0")
+        self.assertEqual(board_ctl.repeat_text(6 * 3600), "every 6 h")
 
     def test_status_prints_baseline_and_reanchor(self):
         # D-184 keys; a board on older firmware does not send them
@@ -3381,3 +3421,87 @@ class TestCentralMap(TmpDirCase):
         self.assertEqual(h2.load(1030), 28)
         self.assertEqual(h2.at(1005)[0], 40.0)
         self.assertEqual(central_map.stable_cloud(h2, g, 1013, [8, 8])["states"][0], "still")
+
+
+class TestSignalField(TmpDirCase):
+    """D-193: the signal field (central_map.link_sensitivity / field_static /
+    field_live, range_dashboard /api/field). A model; these check its
+    geometry, its guards and its four answers, not an accuracy."""
+    LAM = 299.792458 / 2412.0
+    G = {"W": 6.0, "D": 4.8, "ap": (3.0, 2.4, 1.0), "boards": [(0.6, 0.8, 3.0), (5.4, 0.8, 3.0)]}
+
+    def test_sensitivity_is_symmetric_bounded_and_falls_with_distance(self):
+        q = central_map.link_sensitivity
+        a, b = self.G["ap"], self.G["boards"][0]
+        for p in ((1.8, 1.0, 2.0), (5.8, 1.0, 0.2), (0.0, 0.0, 4.8), a, b):
+            v = q(a, b, p, self.LAM)
+            self.assertTrue(0.0 <= v <= 1.0, (p, v))
+            self.assertAlmostEqual(v, q(b, a, p, self.LAM))     # transmitter and receiver swap
+        mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2)
+        self.assertGreater(q(a, b, mid, self.LAM), 0.99)        # on the direct path
+        self.assertLess(q(a, b, (5.8, 1.0, 0.2), self.LAM), 0.2)   # far corner
+        near, far = q(a, b, (0.6, 0.8, 3.8), self.LAM), q(a, b, (0.6, 0.8, 4.6), self.LAM)
+        self.assertGreater(near, far)                            # beside the board > further out
+        # guards: AP on the board, zero wavelength, zero noticed ratio -> 0, never NaN
+        self.assertEqual(q(a, a, mid, self.LAM), 0.0)
+        self.assertEqual(q(a, b, mid, 0.0), 0.0)
+        self.assertEqual(q(a, b, mid, self.LAM, r0=0.0), 0.0)
+
+    def test_static_field_shapes_and_missing_positions(self):
+        st = central_map.field_static(self.G, self.LAM)
+        n = st["nx"] * st["nz"]
+        self.assertEqual((st["nx"], st["nz"]), (24, 19))
+        for L in st["links"]:
+            self.assertEqual((len(L["vol"]), len(L["col"])), (n * len(st["ys"]), n))
+            self.assertTrue(all(0 <= v <= 100 for v in L["vol"]))
+        json.dumps(st, allow_nan=False)
+        g = dict(self.G, boards=[self.G["boards"][0], None])
+        self.assertIsNone(central_map.field_static(g, self.LAM)["links"][1])
+        self.assertEqual(central_map.field_static(dict(self.G, ap=None), self.LAM)["links"], [None, None])
+        g = dict(self.G, boards=[self.G["ap"], self.G["boards"][1]])   # AP and board at one spot
+        self.assertIsNone(central_map.field_static(g, self.LAM)["links"][0])
+        self.assertNotEqual(st["key"], central_map.field_static(g, self.LAM)["key"])
+
+    def test_four_answers(self):
+        st = central_map.field_static(self.G, self.LAM)
+        L = central_map.field_live
+        self.assertEqual(L(st, [None, None])["mode"], "no live data")
+        self.assertEqual(L(st, [0.1, 0.2])["mode"], "no movement")
+        one = L(st, [0.9, 0.05])
+        self.assertEqual((one["mode"], one["busy"]), ("one link", [0]))
+        self.assertLess(one["peak"][0], self.G["ap"][0])          # board 1's side
+        k = max(range(len(one["post"])), key=one["post"].__getitem__)
+        self.assertGreater(st["links"][0]["col"][k], 0.9)         # link 1 sees it ...
+        self.assertLess(st["links"][1]["col"][k], 0.5)            # ... link 2 hardly
+        two = L(st, [0.05, 0.9])
+        self.assertGreater(two["peak"][0], self.G["ap"][0])       # board 2's side
+        both = L(st, [0.9, 0.9])
+        self.assertEqual((both["mode"], both["busy"]), ("several links", [0, 1]))
+        self.assertLess(abs(both["peak"][0] - self.G["ap"][0]), 1.0)   # where the links meet
+        for r in (one, two, both):
+            self.assertTrue(0 < r["area_share"] <= 1 and r["area_m2"] > 0)
+            json.dumps(r, allow_nan=False)
+        # a board without live data is left out, not read as quiet
+        self.assertEqual(L(st, [0.9, None])["mode"], "one link")
+        self.assertEqual(L(central_map.field_static(dict(self.G, ap=None), self.LAM), [0.9, 0.9])["mode"],
+                         "no live data")
+
+    def test_dashboard_endpoint(self):
+        labs = FakeLabs()
+        d = range_dashboard.Dashboard([("board 1", "http://b1"), ("board 2", "http://b2")],
+                                      os.path.join(self.tmp, "cfg.json"), {}, fetch=labs)
+        self.assertEqual(d.field(now=1000.0)["mode"], "no live data")   # nothing placed, no data
+        d.set_room({"items": [], "size": {"W": 6.0, "D": 4.8, "H": 2.8},
+                    "devices": {"ap": {"x": 3.0, "y": 2.4, "z": 1.0, "yaw": 0},
+                                "boards": [{"x": 0.6, "y": 0.8, "z": 3.0, "yaw": 0},
+                                           {"x": 5.4, "y": 0.8, "z": 3.0, "yaw": 0}]}})
+        for s in range(995, 1001):
+            d.mhist.add(0, s + 0.5, 40.0)
+            d.mhist.add(1, s + 0.5, 1.0)
+        f = d.field(t=1000, thrs=[8.0, 8.0], now=1000.5)
+        self.assertEqual((f["mode"], f["busy"], f["live"], f["from_room"]), ("one link", [0], True, True))
+        self.assertIn("static", f)
+        self.assertNotIn("static", d.field(t=1000, thrs=[8.0, 8.0], with_static=False, now=1000.5))
+        self.assertEqual(d.field(t=1000, thrs=[8.0, 8.0], now=1000.5)["key"], f["key"])
+        json.dumps(f, allow_nan=False)
+        self.assertEqual(d.field(t=1100, thrs=[8.0, 8.0], now=1100.0)["mode"], "no live data")   # stale

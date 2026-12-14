@@ -44,8 +44,24 @@ input[type=range] { width: 100%; }
 
 <div class="panel" id="boards"></div>
 
+<div class="panel" id="fieldp" style="left:14px;top:150px;width:360px">
+  <label><input type="checkbox" id="fieldOn" checked> <b>Signal field</b> (3D, physical model)</label>
+  <div class="big" id="fieldMode" style="font-size:18px">-</div>
+  <div class="muted" id="fieldTxt">-</div>
+  <div class="muted" id="fieldWarn" style="color:#fbb315;display:none">Device positions are <b>placeholders</b> (floor-plan cells, assumed heights).
+    Enter the real room and positions in <a href="/room" style="color:#fbb315">/room</a>: that matters more than any model.</div>
+  <details class="muted"><summary>What the glow means</summary>
+    Each link's coloured glow is where a moving person would change that link (the bistatic radar equation:
+    strongest near the AP and near the board, plus blocking inside the first Fresnel zones); it brightens with the board's live motion.
+    The <b style="color:#eb6263">red glow</b> is where <b>one</b> moving person fits the links' readings best; its size is the honest
+    uncertainty. With two links that share one AP the answer can only be: near link 1, near link 2, several links busy
+    (not resolvable), or no movement. Assumed: person cross-section 0.5 m², smallest noticed reflection 0.15 of the direct signal,
+    no walls or furniture. <b>Not validated</b>: no position has been measured yet (the walk test can score it). Idea from RuView's
+    Gaussian-splat signal field; our own code.</details>
+</div>
+
 <div class="panel" id="cloudp" style="right:14px;bottom:14px;width:330px">
-  <label><input type="checkbox" id="cloudOn" checked> <b>Motion cloud</b> (model estimate)</label>
+  <label><input type="checkbox" id="cloudOn"> <b>Motion cloud</b> (older model estimate)</label>
   <div class="muted" id="cloudTxt">-</div>
   <label class="muted" for="zw">Assumed width of each link's sensitive area: <b id="zwv">1.0</b> m</label>
   <input type="range" id="zw" min="0.3" max="3" step="0.1" value="1.0">
@@ -73,10 +89,90 @@ const T = (i) => thr[i] ?? 5;
 let S = null, built = false, spin = false;   // no auto-rotation (user, 2026-12-07)
 // ---------- motion cloud: computed by the central system (range_dashboard /api/cloud,
 // central_map.py): fast rise / slow fall, peak with hysteresis, recorded per second (replayable)
-let cloudOn = true, zoneW = Number(localStorage.getItem("zoneW") || 1.0);
+let cloudOn = localStorage.getItem("cloudOn") === "1", zoneW = Number(localStorage.getItem("zoneW") || 1.0);
 let srv = null, replayT = null;
 const EMBED = new URLSearchParams(location.search).get("embed") === "1";
-window.setReplay = (t) => { replayT = t; pollCloud(); };     // called by /central
+window.setReplay = (t) => { replayT = t; pollCloud(); pollField(); };     // called by /central
+// ---------- signal field (D-193): range_dashboard /api/field, central_map.field_static / field_live
+let fieldOn = localStorage.getItem("fieldOn") !== "0", fst = null, fld = null;
+async function pollField() {
+  if (!fieldOn) return;
+  try {
+    const q = `/api/field?thr=${(S ? S.boards : [0, 0]).map((b, i) => T(i)).join(",")}` + (fst ? "" : "&static=1") + (replayT ? `&t=${Math.round(replayT)}` : "");
+    const j = await (await fetch(q, { cache: "no-store" })).json();
+    if (j.static) fst = j.static;
+    if (fst && j.key !== fst.key) { fst = null; return; }     // geometry changed: fetch the static part again
+    fld = j;
+  } catch (e) { fld = null; }
+}
+setInterval(pollField, 250);
+const SPR = {};
+function sprite(hex) {                       // one soft round splat per colour, drawn many times
+  if (SPR[hex]) return SPR[hex];
+  const c = document.createElement("canvas"); c.width = c.height = 64;
+  const g = c.getContext("2d"), r = g.createRadialGradient(32, 32, 0, 32, 32, 32), n = parseInt(hex.slice(1), 16);
+  const rgb = `${n >> 16},${(n >> 8) & 255},${n & 255}`;
+  r.addColorStop(0, `rgba(${rgb},1)`); r.addColorStop(0.35, `rgba(${rgb},.55)`); r.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = r; g.fillRect(0, 0, 64, 64);
+  return (SPR[hex] = c);
+}
+function splat(p3, hex, size, alpha) {
+  const p = proj(p3); if (!p || alpha < 0.004) return;
+  const s = Math.min(innerWidth, innerHeight) * 0.9 * size / p[2];
+  ctx.globalAlpha = Math.min(1, alpha); ctx.drawImage(sprite(hex), p[0] - s / 2, p[1] - s / 2, s, s);
+}
+function drawField(dt) {
+  if (!fieldOn || !fst || !fld) return;
+  const nx = fst.nx, nz = fst.nz, ys = fst.ys, cw = fst.W / nx, cd = fst.D / nz, nY = ys.length;
+  disp.fu = disp.fu || []; (fld.us || []).forEach((u, i) => disp.fu[i] = ease(disp.fu[i] || 0, u == null ? 0 : u, dt));
+  if (!disp.post || disp.post.length !== fld.post.length) disp.post = fld.post.map(() => 0);
+  disp.post = disp.post.map((v, k) => ease(v, fld.post[k], dt));
+  ctx.save(); ctx.globalCompositeOperation = "lighter";
+  fst.links.forEach((L) => {
+    if (!L) return;
+    const u = fld.us && fld.us[L.board] != null ? disp.fu[L.board] : null; if (u == null) return;   // no live data: draw nothing
+    const col = COL[L.board % COL.length], base = 0.016 + 0.06 * u;   // many splats overlap along a view ray: keep each faint
+    for (let k = 0; k < L.vol.length; k++) {
+      const v = L.vol[k]; if (v < 35) continue;
+      const iy = k % nY, cell = (k - iy) / nY, iz = cell % nz, ix = (cell - iz) / nz;
+      splat([(ix + 0.5) * cw, ys[iy], (iz + 0.5) * cd], col, 0.42, base * (v / 100) ** 3);
+    }
+  });
+  const A = Math.max(0, ...(disp.fu || [0]));
+  ctx.restore(); ctx.globalAlpha = 1;
+  if (fld.mode === "one link") {    // the best-fit half (post >= 50), normal blending (no white-out); not when several links are busy (not resolvable)
+    for (let k = 0; k < disp.post.length; k++) {
+      const v = disp.post[k]; if (v < 50) continue;
+      const iz = k % nz, ix = (k - iz) / nz, a = 0.10 * A * (v / 100) ** 2;
+      for (const y of [0.35, 0.85, 1.35]) splat([(ix + 0.5) * cw, y, (iz + 0.5) * cd], "#eb6263", 0.5, a);
+    }
+  }
+  if (fld.mode === "one link" && fld.peak && A > 0.5)
+    label([fld.peak[0], 2.1, fld.peak[1]], "a moving person fits best somewhere in the red glow (model)", "#eb6263", 12, true);
+  if (fld.mode === "several links")
+    label([fst.W / 2, 2.4, fst.D / 2], "several links busy: position not resolvable", "#fbb315", 13, true);
+  // "still": the board says present without motion (its static branch); a label on that link, no position
+  const w = world();
+  (fld.states || []).forEach((x, i) => {
+    if (x !== "still" || !w.ap || !w.boards[i]) return;
+    label([(w.ap[0] + w.boards[i][0]) / 2, 1.95 - 0.3 * i, (w.ap[2] + w.boards[i][2]) / 2], `B${i + 1}: someone still near this link (where along it: not measured)`, "#9cc3f5", 12, true);
+  });
+}
+function fieldPanel() {
+  const m = document.getElementById("fieldMode"), x = document.getElementById("fieldTxt"), wn = document.getElementById("fieldWarn");
+  if (!m) return;
+  if (!fieldOn) { m.textContent = "off"; x.textContent = ""; wn.style.display = "none"; return; }
+  if (!fld) { m.textContent = "waiting for the central system…"; x.textContent = ""; return; }
+  const nm = (i) => `B${i + 1}`, busy = (fld.busy || []).map(nm).join(" + ");
+  m.textContent = fld.mode === "no live data" ? (replayT ? "NO DATA at this moment" : "NO LIVE DATA") : fld.mode === "no movement" ? "no movement" :
+    fld.mode === "one link" ? `movement near link ${busy}` : `several links busy (${busy}): not resolvable`;
+  m.className = "big" + (fld.mode === "one link" || fld.mode === "several links" ? " hot" : "");
+  x.textContent = (replayT ? "REPLAY " + new Date(fld.t * 1000).toLocaleTimeString() + " · " : "live · ") +
+    (fld.us || []).map((u, i) => `${nm(i)} ${u == null ? "no data" : Math.round(100 * u) + " %"}`).join(", ") +
+    ((fld.states || []).some((x) => x) ? " · " + fld.states.map((x, i) => `${nm(i)} ${x || "no data"}`).join(", ") : "") +
+    (fld.mode === "one link" && fld.area_m2 != null ? ` · best-fit area ≈ ${fld.area_m2} m² (${Math.round(100 * fld.area_share)} % of the floor)` : "");
+  wn.style.display = fld.from_room ? "none" : "";
+}
 async function pollCloud() {
   try {
     const q = `/api/cloud?w=${zoneW}&thr=${(S ? S.boards : [0, 0]).map((b, i) => T(i)).join(",")}` + (replayT ? `&t=${Math.round(replayT)}` : "");
@@ -336,6 +432,7 @@ function draw(tms) {
     }
   }
   drawRoom();
+  drawField(dt);
   // links: zone, packets, glow, pulse
   S.boards.forEach((b, i) => {
     const bp = w.boards[i]; if (!bp || !w.ap) return;
@@ -407,7 +504,11 @@ function draw(tms) {
 // ---------- side panel
 let cloudInfo = "-";
 setInterval(() => { const el = document.getElementById("cloudTxt"); if (el) el.textContent = cloudOn ? cloudInfo : "off"; }, 500);
-document.getElementById("cloudOn").onchange = (e) => { cloudOn = e.target.checked; };
+document.getElementById("cloudOn").checked = cloudOn;
+document.getElementById("cloudOn").onchange = (e) => { cloudOn = e.target.checked; localStorage.setItem("cloudOn", cloudOn ? "1" : "0"); };
+document.getElementById("fieldOn").checked = fieldOn;
+document.getElementById("fieldOn").onchange = (e) => { fieldOn = e.target.checked; localStorage.setItem("fieldOn", fieldOn ? "1" : "0"); if (fieldOn) pollField(); };
+setInterval(fieldPanel, 300);
 document.getElementById("zw").value = zoneW; document.getElementById("zwv").textContent = zoneW.toFixed(1);
 document.getElementById("zw").oninput = (e) => { zoneW = Number(e.target.value); localStorage.setItem("zoneW", String(zoneW)); document.getElementById("zwv").textContent = zoneW.toFixed(1); };
 function panel() {
@@ -450,6 +551,7 @@ refresh(); setInterval(refresh, 250);
 if (EMBED) {
   for (const id of ["note", "top"]) { const e = document.getElementById(id); if (e) e.style.display = "none"; }
   document.querySelectorAll("#cloudp > .muted:last-child").forEach((e) => e.style.display = "none");
+  { const e = document.getElementById("fieldp"); if (e) { e.style.top = "14px"; e.style.width = "250px"; e.style.fontSize = "12px"; } }
   for (const id of ["boards", "cloudp"]) { const e = document.getElementById(id); if (e) { e.style.width = "250px"; e.style.fontSize = "12px"; } }
 }
 requestAnimationFrame(draw);

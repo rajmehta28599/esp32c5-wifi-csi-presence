@@ -141,6 +141,7 @@ This section is about scope and architecture. None of it is about accuracy.
   - Wi-CaL used 4 links.
   - WifiU, PhaseBeat, TensorBeat and DeMan used a 3-antenna Intel 5300 and a PC.
   - RuView recommends 2+ nodes and a host.
+  - RuView v0.9.6-beta.1 (pre-release dated "03 Dec" on its release page, year inferred 2026; read 2026-12-09) recommends 3-6 ESP32-S3 nodes per room; its ESP32-C5 profile is "experimental" (2.4 GHz only, cadence sometimes under its 20 packets/s target, no C5 release bundle), and its notes say its test data "is SYNTHETIC" and live pose "is not a validated capability". Its Three.js Gaussian-splat signal field gave the idea for this repo's `/3d` signal field (D-193; own code, own model). Rechecked 2026-12-10 via the GitHub API: no newer release (latest v0.9.6-beta.1 and CI snapshot v3899, both 2026-12-03 UTC); open PRs since then are dependency/submodule updates, a German UI locale, a sensing-server port fix and a pose-demo canvas fix (#1428), none merged.
 - **Everything runs on the chip: no PC, cloud or subscription.**
   - Every ESP32 paper found ran its analysis on a PC, laptop or Pi. Pulse-Fi only *estimated* 0.15 s per inference, on an ESP32 that has an FPU.
   - Xfinity keeps motion history in Comcast's cloud for 7 days, where it can be disclosed under subpoena, and its Shield Select tier costs $15 a month.

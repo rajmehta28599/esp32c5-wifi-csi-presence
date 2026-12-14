@@ -21,8 +21,14 @@ SMOOTH_S (6) seconds with a fast rise and slow fall (half-life HALF_S 1.5 s), th
 < 0.35 (or 5 s without a >= 0.5), and each board has a state: moving,
 still (present without motion; posture is NOT measured), empty.
 
+SIGNAL FIELD (D-193, field_static / field_live, /api/field): a second,
+physically motivated model in 3D, after RuView's Gaussian-splat signal
+field (github.com/ruvnet/RuView, MIT; only the idea, no code). See
+field_static's docstring. Like the cloud it is NOT validated: no position
+has been labelled; the walk test (D-191) is the way to score both models.
+
 No ESP-IDF, plain Python, host-tested
-(test_count_lab.py, class TestCentralMap).
+(test_count_lab.py, classes TestCentralMap, TestSignalField).
 """
 from __future__ import annotations
 
@@ -273,6 +279,118 @@ def stable_cloud(hist, geom, t, thrs, width=1.0):
     c["states"] = states(hist, t, us, thrs)
     c["smoothed"] = [None if u is None else round(u, 3) for u in us]
     return c
+
+
+# ---------------------------------------------------------------- signal field (D-193)
+# Every constant below is ASSUMED (not measured in this room) and is a parameter.
+FIELD_GRID = 0.25                 # floor cell (m)
+FIELD_YS = (0.15, 0.45, 0.75, 1.05, 1.35, 1.65, 1.95)   # heights of the 3D volume (m)
+BODY_YS = (0.3, 0.75, 1.05, 1.35, 1.65)   # assumed heights sampled on a standing person (m)
+RCS_M2 = 0.5                      # assumed radar cross-section of a person at 2.4 GHz (m^2)
+R0 = 0.15                         # assumed: smallest reflected/direct amplitude ratio a board notices
+FALSE_RATE = 0.02                 # assumed: chance that a link fires with nobody near it
+MIN_D = 0.15                      # distances below this are clamped (near-field; no 1/0)
+MOVING_U = 0.5                    # activation that counts as "this link sees movement"
+
+
+def link_sensitivity(a, b, p, lam, rcs=RCS_M2, r0=R0):
+    """Chance (0..1) that a moving person at p changes link a->b enough to
+    be seen. Two physical effects, both standard:
+      reflection: the bistatic radar equation gives the reflected-to-direct
+        amplitude ratio  r = sqrt(rcs / 4 pi) * L / (d1 * d2)  (L = |ab|,
+        d1 = |ap|, d2 = |pb|): high near either end, low far away;
+      blocking/diffraction: a body inside the first Fresnel zones changes
+        the direct path itself; weight exp(-excess / lam), excess =
+        d1 + d2 - L (the first zone ends at lam / 2).
+    seen = 1 - exp(-((r + blocking) / r0)^2). Walls, furniture and the
+    antenna patterns are ignored. -> float in [0, 1]."""
+    L = math.dist(a, b)
+    if not (L > MIN_D) or not (lam > 0) or not (r0 > 0):
+        return 0.0
+    d1, d2 = max(math.dist(a, p), MIN_D), max(math.dist(p, b), MIN_D)
+    refl = math.sqrt(max(rcs, 0.0) / (4.0 * math.pi)) * L / (d1 * d2)
+    block = math.exp(-max(0.0, d1 + d2 - L) / lam)
+    x = (refl + block) / r0
+    return 0.0 if x != x else 1.0 - math.exp(-min(x * x, 50.0))
+
+
+def field_key(geom, lam, rcs=RCS_M2, r0=R0):
+    """Changes whenever anything field_static depends on changes."""
+    r = lambda v: None if v is None else [round(float(c), 3) for c in v]  # noqa: E731
+    return json.dumps([round(geom["W"], 3), round(geom["D"], 3), r(geom["ap"]),
+                       [r(b) for b in geom["boards"]], round(lam, 5), rcs, r0])
+
+
+def field_static(geom, lam, rcs=RCS_M2, r0=R0, grid=FIELD_GRID):
+    """What each link can sense, independent of live data.
+    -> {"key", "W", "D", "nx", "nz", "ys", "lam", "rcs", "r0",
+        "links": [{"board": i, "vol": [0..100 per (ix, iz, iy), x-major,
+                   then z, then height], "col": [0..1 per floor cell: the
+                   highest over BODY_YS]} | None per board]}
+    A board (or the AP) without a position gives None."""
+    W, D = float(geom["W"]), float(geom["D"])
+    nx, nz = max(1, round(W / grid)), max(1, round(D / grid))
+    out = {"key": field_key(geom, lam, rcs, r0), "W": W, "D": D, "nx": nx, "nz": nz,
+           "ys": list(FIELD_YS), "lam": lam, "rcs": rcs, "r0": r0, "links": []}
+    a = geom.get("ap")
+    for i, b in enumerate(geom.get("boards") or []):
+        if a is None or b is None or not (math.dist(a, b) > MIN_D):
+            out["links"].append(None)
+            continue
+        vol, col = [], []
+        for ix in range(nx):
+            x = (ix + 0.5) * W / nx
+            for iz in range(nz):
+                z = (iz + 0.5) * D / nz
+                vol.extend(int(round(100 * link_sensitivity(a, b, (x, y, z), lam, rcs, r0))) for y in FIELD_YS)
+                col.append(round(max(link_sensitivity(a, b, (x, y, z), lam, rcs, r0) for y in BODY_YS), 4))
+        out["links"].append({"board": i, "vol": vol, "col": col})
+    return out
+
+
+def field_live(static, us, eps=FALSE_RATE):
+    """Where one moving person could be, given each link's activation u
+    (0..1, None = no live data): per floor cell
+        fit = prod_i [u_i q_i + (1 - u_i)(1 - q_i)],  q_i = eps + (1 - eps) col_i
+    shown as 0..100 of the best cell. Links without data or position are
+    left out. mode: "no live data" | "no movement" | "one link" (near that
+    link) | "several links" (more than one link busy: one person near the AP
+    where the links meet, or several people, or a busy room; the position is
+    NOT resolvable). area_m2 / area_share: floor where fit >= half the best
+    (the honest size of "where"). -> dict, every number finite."""
+    links = [(L, us[L["board"]]) for L in static["links"]
+             if L is not None and L["board"] < len(us) and us[L["board"]] is not None]
+    n = static["nx"] * static["nz"]
+    out = {"post": [0] * n, "mode": "no live data", "busy": [], "area_m2": None,
+           "area_share": None, "peak": None}
+    if not links:
+        return out
+    busy = [L["board"] for L, u in links if u >= MOVING_U]
+    out["busy"] = busy
+    if not busy:
+        out["mode"] = "no movement"
+        return out
+    out["mode"] = "one link" if len(busy) == 1 else "several links"
+    fit = []
+    for k in range(n):
+        f = 1.0
+        for L, u in links:
+            q = eps + (1.0 - eps) * L["col"][k]
+            f *= u * q + (1.0 - u) * (1.0 - q)
+        fit.append(f)
+    mx = max(fit)
+    if not (mx > 0):
+        return out
+    out["post"] = [int(round(100 * f / mx)) for f in fit]
+    cell = (static["W"] / static["nx"]) * (static["D"] / static["nz"])
+    hi = sum(1 for f in fit if f >= 0.5 * mx)
+    out["area_m2"] = round(hi * cell, 2)
+    out["area_share"] = round(hi / n, 3)
+    k = max(range(n), key=fit.__getitem__)
+    ix, iz = divmod(k, static["nz"])
+    out["peak"] = [round((ix + 0.5) * static["W"] / static["nx"], 3),
+                   round((iz + 0.5) * static["D"] / static["nz"], 3)]
+    return out
 
 
 class MotionHistory:
